@@ -27,8 +27,6 @@ public final class UpdaterClient implements ClientModInitializer {
     private static volatile Check latest;
     private static CompletableFuture<Check> running;
     private static boolean started;
-    /** 本次启动刚报过上一次换文件的结果：主菜单保留入口，好让人回滚。 */
-    private static boolean showRollbackEntry;
 
     @Override
     public void onInitializeClient() {
@@ -49,9 +47,9 @@ public final class UpdaterClient implements ClientModInitializer {
                     recheck();
                 }
             }
-            addButtonIfNeeded(screen);
-            // 查完时人还停在主菜单：下一拍补上按钮。
-            ScreenEvents.afterTick(screen).register(UpdaterClient::addButtonIfNeeded);
+            addOrUpdateButton(screen);
+            // 查完时人还停在主菜单：下一拍更新按钮文字。
+            ScreenEvents.afterTick(screen).register(UpdaterClient::addOrUpdateButton);
         });
     }
 
@@ -91,6 +89,11 @@ public final class UpdaterClient implements ClientModInitializer {
         started = true;
     }
 
+    /** 正在后台查。 */
+    public static synchronized boolean checking() {
+        return running != null && !running.isDone();
+    }
+
     public static Check latest() {
         return latest;
     }
@@ -112,22 +115,15 @@ public final class UpdaterClient implements ClientModInitializer {
                 : Component.translatable("kizuna_meridian_updater.button");
     }
 
-    private static boolean wanted(Check check) {
-        boolean problem = check != null && check.status() == Check.Status.BAD_SIGNATURE;
-        return count(check) > 0 || problem || showRollbackEntry || updater.pending();
-    }
-
-    private static void addButtonIfNeeded(Screen screen) {
+    /**
+     * 主菜单右上角入口一直在（用户 12-04 定）：有要处理的写「模组更新（N）」，验签不过写「模组更新（！）」，
+     * 其余写「模组更新」，进去可以回滚、可以再查一遍。
+     */
+    private static void addOrUpdateButton(Screen screen) {
         Check check = latest;
         var widgets = Screens.getWidgets(screen);
         Button existing = (Button) widgets.stream()
                 .filter(widget -> widget instanceof Button && UpdateEntryMarker.is(widget)).findFirst().orElse(null);
-        if (!wanted(check)) {
-            if (existing != null) {
-                widgets.remove(existing);
-            }
-            return;
-        }
         Component label = buttonLabel(check);
         if (existing != null) {
             existing.setMessage(label);
@@ -142,7 +138,6 @@ public final class UpdaterClient implements ClientModInitializer {
     /** 下次进主菜单报一句上次换文件的结果。 */
     private static void reportLast(Minecraft client) {
         updater.takeUnreported().ifPresent(last -> {
-            showRollbackEntry = "applied".equals(last.get("status"));
             SystemToast.add(client.gui.toastManager(), SystemToast.SystemToastId.PERIODIC_NOTIFICATION,
                     Component.translatable("kizuna_meridian_updater.title"), resultLine(last));
         });

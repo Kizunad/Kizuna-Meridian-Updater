@@ -9,6 +9,7 @@
   "kizuna_meridian_updater.offline": "连不上更新服务器，稍后再查",
   "kizuna_meridian_updater.bad_signature": "清单签名不对，没有更新",
   "kizuna_meridian_updater.update_all": "全部更新",
+  "kizuna_meridian_updater.recheck": "再查一遍",
   "kizuna_meridian_updater.rollback": "回滚到上一次",
   "kizuna_meridian_updater.later": "稍后",
   "kizuna_meridian_updater.quit": "退出游戏",

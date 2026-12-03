@@ -9,6 +9,7 @@
   "kizuna_meridian_updater.offline": "Could not reach the update server; try again later",
   "kizuna_meridian_updater.bad_signature": "The mod list signature is wrong; nothing was updated",
   "kizuna_meridian_updater.update_all": "Update All",
+  "kizuna_meridian_updater.recheck": "Check Again",
   "kizuna_meridian_updater.rollback": "Roll Back Last",
   "kizuna_meridian_updater.later": "Later",
   "kizuna_meridian_updater.quit": "Quit Game",

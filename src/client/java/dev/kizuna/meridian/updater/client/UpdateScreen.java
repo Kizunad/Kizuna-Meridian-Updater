@@ -15,6 +15,7 @@ import net.minecraft.network.chat.Component;
 
 /**
  * 模组更新清单页：每行模组名、本机状态、要下载的大小，底下「全部更新」「回滚到上一次」「稍后」。
+ * 没有要处理的（都是最新、连不上、验签不过）时，「全部更新」换成「再查一遍」。
  * 照原版中性风格：原版菜单底、原版按钮、白字灰字，不加自己的颜色和框。
  */
 public final class UpdateScreen extends Screen {
@@ -51,7 +52,7 @@ public final class UpdateScreen extends Screen {
         int gap = 6;
         int left = width / 2 - (buttonWidth * 3 + gap * 2) / 2;
         updateButton = addRenderableWidget(Button.builder(Component.translatable("kizuna_meridian_updater.update_all"),
-                pressed -> startDownload()).bounds(left, y, buttonWidth, 20).build());
+                pressed -> updateOrRecheck()).bounds(left, y, buttonWidth, 20).build());
         rollbackButton = addRenderableWidget(Button.builder(Component.translatable("kizuna_meridian_updater.rollback"),
                 pressed -> queueRollback()).bounds(left + buttonWidth + gap, y, buttonWidth, 20).build());
         laterButton = addRenderableWidget(Button.builder(Component.translatable("kizuna_meridian_updater.later"),
@@ -64,8 +65,11 @@ public final class UpdateScreen extends Screen {
     private void refreshButtons() {
         Check check = UpdaterClient.latest();
         boolean listing = state == State.LIST || state == State.FAILED;
+        boolean anything = UpdaterClient.count(check) > 0;
+        updateButton.setMessage(Component.translatable(anything
+                ? "kizuna_meridian_updater.update_all" : "kizuna_meridian_updater.recheck"));
         updateButton.visible = listing;
-        updateButton.active = listing && UpdaterClient.count(check) > 0;
+        updateButton.active = listing && !UpdaterClient.checking();
         rollbackButton.visible = listing;
         rollbackButton.active = listing && UpdaterClient.updater().canRollback();
         quitButton.visible = state == State.READY || state == State.ROLLBACK_QUEUED;
@@ -75,6 +79,17 @@ public final class UpdateScreen extends Screen {
     @Override
     public void tick() {
         refreshButtons();
+    }
+
+    private void updateOrRecheck() {
+        if (UpdaterClient.count(UpdaterClient.latest()) > 0) {
+            startDownload();
+        } else {
+            state = State.LIST;
+            scroll = 0;
+            UpdaterClient.recheck();
+            refreshButtons();
+        }
     }
 
     private void startDownload() {
@@ -170,7 +185,7 @@ public final class UpdateScreen extends Screen {
             default -> {
             }
         }
-        if (check == null || check.status() != Check.Status.OK) {
+        if (check == null || check.status() != Check.Status.OK || UpdaterClient.checking()) {
             return;
         }
         int listBottom = state == State.FAILED ? bottom - 16 : bottom;
@@ -192,7 +207,7 @@ public final class UpdateScreen extends Screen {
     }
 
     private Component headline(Check check) {
-        if (check == null) {
+        if (check == null || UpdaterClient.checking()) {
             return Component.translatable("kizuna_meridian_updater.checking");
         }
         return switch (check.status()) {

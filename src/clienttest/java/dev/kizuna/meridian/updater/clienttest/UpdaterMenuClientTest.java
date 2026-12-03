@@ -39,7 +39,8 @@ import org.lwjgl.glfw.GLFW;
 import net.minecraft.client.gui.screens.TitleScreen;
 
 /**
- * 客户端验收：本地 HTTP 挂测试签名清单，主菜单出现「模组更新（N）」，打开清单页截图，点「全部更新」下好，
+ * 客户端验收：本地 HTTP 挂测试签名清单。先是都最新：主菜单仍有不带数字的「模组更新」，清单页「再查一遍」；
+ * 换上有更新的清单点「再查一遍」，主菜单出现「模组更新（N）」，打开清单页截图，点「全部更新」下好，
  * 再把清单改一个字节，清单页写「清单签名不对，没有更新」。测试密钥现生成，官方公钥不动。
  */
 public final class UpdaterMenuClientTest implements FabricClientGameTest {
@@ -85,9 +86,36 @@ public final class UpdaterMenuClientTest implements FabricClientGameTest {
             Path mods = Path.of("updater-test-mods").toAbsolutePath();
             deleteTree(mods);
             Files.createDirectories(mods);
-            // 本机：铜钱（最新）、经脉框架（内容旧了，版本号没变）、已下架的旧附属。
+            // 本机：铜钱、经脉框架，和第一份清单一致（N=0）。
             Files.write(mods.resolve("kizuna-meridian-currency-addon-0.1.0.jar"), jar("meridian_currency", "铜钱银两", "v1"));
             Files.write(mods.resolve("kizuna-meridian-mod-framework-fabric-0.1.0.jar"), jar("meridian_framework", "经脉框架", "v1"));
+            var mods0 = List.of(
+                    entry(base, "meridian_currency", "铜钱银两", "kizuna-meridian-currency-addon-0.1.0.jar", "both",
+                            jar("meridian_currency", "铜钱银两", "v1"), List.of()),
+                    entry(base, "meridian_framework", "经脉框架", "kizuna-meridian-mod-framework-fabric-0.1.0.jar", "both",
+                            jar("meridian_framework", "经脉框架", "v1"), List.of()));
+            publish(mods0, true);
+
+            var updater = new Updater(mods, base + "/index.json", publicKey, true, "26.2");
+            UpdaterClient.useForTesting(updater);
+            Check none = UpdaterClient.recheck().join();
+            if (none.status() != Check.Status.OK || !none.actionable().isEmpty()) {
+                throw new AssertionError("第一份清单应 0 项要处理，实际 " + none.status() + " " + Updater.describe(none));
+            }
+            context.setScreen(TitleScreen::new);
+            context.waitFor(client -> menuButton(client) != null);
+            String noneLabel = context.computeOnClient(client -> menuButton(client).getMessage().getString());
+            note("N=0 时主菜单按钮：" + noneLabel);
+            if (!noneLabel.equals("模组更新")) {
+                throw new AssertionError("N=0 时按钮文字是 " + noneLabel);
+            }
+            context.takeScreenshot(TestScreenshotOptions.of("updater-title-menu-none").disableCounterPrefix());
+            context.runOnClient(client -> press(menuButton(client)));
+            context.waitForScreen(UpdateScreen.class);
+            context.waitTicks(5);
+            context.takeScreenshot(TestScreenshotOptions.of("updater-list-none").disableCounterPrefix());
+
+            // 加一个已下架的旧附属，换上第二份清单（经脉框架内容变了、新增经脉界面），点「再查一遍」。
             Files.write(mods.resolve("kizuna-meridian-old-addon-0.1.0.jar"), jar("meridian_old", "旧附属", "v1"));
             var mods1 = List.of(
                     entry(base, "meridian_currency", "铜钱银两", "kizuna-meridian-currency-addon-0.1.0.jar", "both",
@@ -100,16 +128,18 @@ public final class UpdaterMenuClientTest implements FabricClientGameTest {
                     entry(base, "meridian_server_only", "服务端专用", "server-only-0.1.0.jar", "server",
                             jar("meridian_server_only", "服务端专用", "v1"), List.of()));
             publish(mods1, true);
-
-            var updater = new Updater(mods, base + "/index.json", publicKey, true, "26.2");
-            UpdaterClient.useForTesting(updater);
-            Check check = UpdaterClient.recheck().join();
-            note("分类：" + Updater.describe(check));
+            context.runOnClient(client -> press(screenButton(client, "再查一遍")));
+            context.waitFor(client -> !UpdaterClient.checking() && UpdaterClient.latest() != null
+                    && UpdaterClient.latest() != none, 20 * 10);
+            Check check = context.computeOnClient(client -> UpdaterClient.latest());
+            note("点「再查一遍」后分类：" + Updater.describe(check));
             if (check.status() != Check.Status.OK || check.actionable().size() != 3) {
                 throw new AssertionError("应有 3 项要处理（更新、新增、下架），实际 " + check.status() + " " + Updater.describe(check));
             }
 
-            context.setScreen(TitleScreen::new);
+            context.waitFor(client -> screenButton(client, "全部更新") != null);
+            context.runOnClient(client -> press(screenButton(client, "稍后")));
+            context.waitForScreen(TitleScreen.class);
             context.waitFor(client -> menuButton(client) != null);
             String label = context.computeOnClient(client -> menuButton(client).getMessage().getString());
             note("主菜单按钮：" + label);
@@ -241,13 +271,20 @@ public final class UpdaterMenuClientTest implements FabricClientGameTest {
     private static byte[] jar(String id, String name, String filler) throws IOException {
         var bytes = new ByteArrayOutputStream();
         try (var zip = new ZipOutputStream(bytes)) {
-            zip.putNextEntry(new ZipEntry("fabric.mod.json"));
+            zip.putNextEntry(fixed("fabric.mod.json"));
             zip.write(("{\"schemaVersion\":1,\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"version\":\"0.1.0\"}")
                     .getBytes(StandardCharsets.UTF_8));
-            zip.putNextEntry(new ZipEntry("filler.txt"));
+            zip.putNextEntry(fixed("filler.txt"));
             zip.write(filler.getBytes(StandardCharsets.UTF_8));
         }
         return bytes.toByteArray();
+    }
+
+    /** 固定时间戳：同样内容不论哪一秒打包，SHA-256 都一样。 */
+    private static ZipEntry fixed(String name) {
+        var entry = new ZipEntry(name);
+        entry.setTime(0L);
+        return entry;
     }
 
     private void note(String line) {
