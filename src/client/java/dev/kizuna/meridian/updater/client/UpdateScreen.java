@@ -1,0 +1,225 @@
+package dev.kizuna.meridian.updater.client;
+
+import dev.kizuna.meridian.updater.core.Check;
+import dev.kizuna.meridian.updater.core.Updater;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+
+/**
+ * 模组更新清单页：每行模组名、本机状态、要下载的大小，底下「全部更新」「回滚到上一次」「稍后」。
+ * 照原版中性风格：原版菜单底、原版按钮、白字灰字，不加自己的颜色和框。
+ */
+public final class UpdateScreen extends Screen {
+    private static final int WHITE = 0xFFFFFFFF;
+    private static final int GRAY = 0xFFA0A0A0;
+    private static final int ROW_HEIGHT = 24;
+    private static final int TOP = 36;
+    private static final int FOOTER = 36;
+    private static final int LIST_WIDTH = 360;
+    private final Screen parent;
+    private State state = State.LIST;
+    private String message = "";
+    private volatile Updater.Progress progress;
+    private int scroll;
+    private Button updateButton;
+    private Button rollbackButton;
+    private Button laterButton;
+    private Button quitButton;
+
+    enum State { LIST, DOWNLOADING, READY, FAILED, ROLLBACK_QUEUED }
+
+    public UpdateScreen(Screen parent) {
+        super(Component.translatable("kizuna_meridian_updater.title"));
+        this.parent = parent;
+        if (UpdaterClient.updater().pending()) {
+            state = State.READY;
+        }
+    }
+
+    @Override
+    protected void init() {
+        int y = height - FOOTER + 8;
+        int buttonWidth = 100;
+        int gap = 6;
+        int left = width / 2 - (buttonWidth * 3 + gap * 2) / 2;
+        updateButton = addRenderableWidget(Button.builder(Component.translatable("kizuna_meridian_updater.update_all"),
+                pressed -> startDownload()).bounds(left, y, buttonWidth, 20).build());
+        rollbackButton = addRenderableWidget(Button.builder(Component.translatable("kizuna_meridian_updater.rollback"),
+                pressed -> queueRollback()).bounds(left + buttonWidth + gap, y, buttonWidth, 20).build());
+        laterButton = addRenderableWidget(Button.builder(Component.translatable("kizuna_meridian_updater.later"),
+                pressed -> onClose()).bounds(left + (buttonWidth + gap) * 2, y, buttonWidth, 20).build());
+        quitButton = addRenderableWidget(Button.builder(Component.translatable("kizuna_meridian_updater.quit"),
+                pressed -> Minecraft.getInstance().stop()).bounds(left, y, buttonWidth, 20).build());
+        refreshButtons();
+    }
+
+    private void refreshButtons() {
+        Check check = UpdaterClient.latest();
+        boolean listing = state == State.LIST || state == State.FAILED;
+        updateButton.visible = listing;
+        updateButton.active = listing && UpdaterClient.count(check) > 0;
+        rollbackButton.visible = listing;
+        rollbackButton.active = listing && UpdaterClient.updater().canRollback();
+        quitButton.visible = state == State.READY || state == State.ROLLBACK_QUEUED;
+        laterButton.active = state != State.DOWNLOADING;
+    }
+
+    @Override
+    public void tick() {
+        refreshButtons();
+    }
+
+    private void startDownload() {
+        Check check = UpdaterClient.latest();
+        if (check == null || UpdaterClient.count(check) == 0) {
+            return;
+        }
+        state = State.DOWNLOADING;
+        progress = new Updater.Progress(0, check.downloadSize(), "");
+        refreshButtons();
+        Updater updater = UpdaterClient.updater();
+        CompletableFuture.supplyAsync(() -> updater.download(check, value -> progress = value), runnable -> {
+            var thread = new Thread(runnable, "kizuna-updater-download");
+            thread.setDaemon(true);
+            thread.start();
+        }).thenAccept(failure -> Minecraft.getInstance().execute(() -> {
+            if (failure == null) {
+                updater.launchSwapperOnExit();
+                state = State.READY;
+            } else {
+                state = State.FAILED;
+                message = failure;
+            }
+            refreshButtons();
+        }));
+    }
+
+    private void queueRollback() {
+        try {
+            UpdaterClient.updater().requestRollback();
+            UpdaterClient.updater().launchSwapperOnExit();
+            state = State.ROLLBACK_QUEUED;
+        } catch (IOException failure) {
+            state = State.FAILED;
+            message = failure.getMessage();
+        }
+        refreshButtons();
+    }
+
+    @Override
+    public void onClose() {
+        minecraft.gui.setScreen(parent);
+    }
+
+    @Override
+    public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
+        scroll = Math.max(0, Math.min(maxScroll(), scroll - (int) Math.signum(vertical) * ROW_HEIGHT));
+        return true;
+    }
+
+    private List<Check.Item> rows() {
+        Check check = UpdaterClient.latest();
+        if (check == null || check.status() != Check.Status.OK) {
+            return List.of();
+        }
+        var rows = new ArrayList<>(check.actionable());
+        check.items().stream().filter(item -> !item.actionable()).forEach(rows::add);
+        return rows;
+    }
+
+    private int maxScroll() {
+        return Math.max(0, rows().size() * ROW_HEIGHT - (height - TOP - FOOTER - 18));
+    }
+
+    @Override
+    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {
+        super.extractRenderState(graphics, mouseX, mouseY, partialTick);
+        graphics.centeredText(font, title, width / 2, 12, WHITE);
+        Check check = UpdaterClient.latest();
+        graphics.centeredText(font, headline(check), width / 2, 24, GRAY);
+        int left = width / 2 - LIST_WIDTH / 2;
+        int right = left + LIST_WIDTH;
+        int bottom = height - FOOTER;
+        switch (state) {
+            case DOWNLOADING -> {
+                var now = progress;
+                String file = now == null ? "" : now.file();
+                graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.downloading",
+                        size(now == null ? 0 : now.done()), size(now == null ? 0 : now.total()), file), width / 2, height / 2, WHITE);
+                return;
+            }
+            case READY -> {
+                graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.ready"), width / 2, height / 2 - 6, WHITE);
+                graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.ready_hint"), width / 2, height / 2 + 6, GRAY);
+                return;
+            }
+            case ROLLBACK_QUEUED -> {
+                graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.rollback_queued"), width / 2, height / 2, WHITE);
+                return;
+            }
+            case FAILED -> graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.download_failed", message),
+                    width / 2, bottom - 12, WHITE);
+            default -> {
+            }
+        }
+        if (check == null || check.status() != Check.Status.OK) {
+            return;
+        }
+        int listBottom = state == State.FAILED ? bottom - 16 : bottom;
+        graphics.enableScissor(left, TOP + 6, right, listBottom);
+        int y = TOP + 8 - scroll;
+        for (Check.Item item : rows()) {
+            if (y + ROW_HEIGHT > TOP && y < listBottom) {
+                graphics.text(font, item.name(), left, y, WHITE);
+                String status = Component.translatable("kizuna_meridian_updater.kind." + item.kind().name().toLowerCase(Locale.ROOT)).getString();
+                String sizeText = item.downloadSize() > 0 ? size(item.downloadSize()) : "";
+                graphics.text(font, status, right - 70 - font.width(status), y, item.actionable() ? WHITE : GRAY);
+                graphics.text(font, sizeText, right - font.width(sizeText), y, GRAY);
+                String detail = detail(item);
+                graphics.text(font, font.plainSubstrByWidth(detail, LIST_WIDTH), left, y + 11, GRAY);
+            }
+            y += ROW_HEIGHT;
+        }
+        graphics.disableScissor();
+    }
+
+    private Component headline(Check check) {
+        if (check == null) {
+            return Component.translatable("kizuna_meridian_updater.checking");
+        }
+        return switch (check.status()) {
+            case OK -> UpdaterClient.count(check) > 0
+                    ? Component.translatable("kizuna_meridian_updater.summary", check.manifest().release(),
+                            UpdaterClient.count(check), size(check.downloadSize()))
+                    : Component.translatable("kizuna_meridian_updater.current", check.manifest().release());
+            case OFFLINE -> Component.translatable("kizuna_meridian_updater.offline");
+            case BAD_SIGNATURE -> Component.translatable("kizuna_meridian_updater.bad_signature");
+            case UNUSABLE -> Component.literal(check.message());
+        };
+    }
+
+    private static String detail(Check.Item item) {
+        if (item.entry() == null) {
+            return item.remove().stream().map(mod -> mod.file()).reduce((a, b) -> a + "，" + b).orElse("");
+        }
+        if (!item.entry().changes().isEmpty() && item.actionable()) {
+            return String.join("；", item.entry().changes());
+        }
+        return item.entry().file();
+    }
+
+    static String size(long bytes) {
+        if (bytes >= 1024 * 1024) {
+            return String.format(Locale.ROOT, "%.1f MB", bytes / 1024.0 / 1024.0);
+        }
+        return String.format(Locale.ROOT, "%.0f KB", Math.ceil(bytes / 1024.0));
+    }
+}

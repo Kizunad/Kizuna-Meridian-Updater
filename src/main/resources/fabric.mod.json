@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "kizuna_meridian_updater",
+  "version": "${version}",
+  "name": "Kizuna Meridian 模组更新",
+  "contact": {
+    "homepage": "https://github.com/Kizunad/Kizuna-Meridian-Updater",
+    "sources": "https://github.com/Kizunad/Kizuna-Meridian-Updater",
+    "issues": "https://github.com/Kizunad/Kizuna-Meridian-Updater/issues"
+  },
+  "icon": "assets/kizuna_meridian_updater/icon.png",
+  "description": "Checks the signed official Kizuna Meridian mod list and updates mods by SHA-256, on request.\n拉签名过的官方经脉模组清单，按 SHA-256 逐个比本机模组，点了才更新。",
+  "authors": [
+    "Kizunad"
+  ],
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "environment": "*",
+  "depends": {
+    "java": ">=25",
+    "minecraft": "26.2",
+    "fabricloader": ">=0.20.1",
+    "fabric-api": "*"
+  },
+  "entrypoints": {
+    "main": [
+      "dev.kizuna.meridian.updater.UpdaterMod"
+    ],
+    "client": [
+      "dev.kizuna.meridian.updater.client.UpdaterClient"
+    ]
+  }
+}

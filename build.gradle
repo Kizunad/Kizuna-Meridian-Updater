@@ -1,0 +1,80 @@
+plugins {
+    id 'java-library'
+    alias(libs.plugins.fabric.loom)
+}
+
+group = 'dev.kizuna.meridian.updater'
+version = '0.1.0'
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://maven.fabricmc.net/' }
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(libs.versions.java.get())
+    withSourcesJar()
+}
+
+sourceSets {
+    // 客户端代码和公共代码同一个源码集，按入口分端；clienttest 只给 Xvfb 截图验收用，不进正式 JAR。
+    main.java.srcDir 'src/client/java'
+    clienttest {
+        compileClasspath += main.compileClasspath + main.output
+        runtimeClasspath += main.runtimeClasspath + main.output
+    }
+}
+
+dependencies {
+    minecraft libs.minecraft
+    implementation libs.fabric.loader
+    implementation libs.fabric.api
+    testImplementation libs.junit4
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = libs.versions.java.get().toInteger()
+}
+
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') {
+        expand([version: project.version]) { escapeBackslash = true }
+    }
+}
+
+jar { from 'LICENSE', 'NOTICE' }
+
+test {
+    // 集成测试要另起换文件进程：把正式类目录交给测试，换文件进程只用它（和正式 JAR 一样不带 Minecraft）。
+    dependsOn 'classes'
+    systemProperty 'updater.swapClasspath', sourceSets.main.output.classesDirs.asPath
+    systemProperty 'updater.javaHome', javaToolchains.launcherFor(java.toolchain).get().metadata.installationPath.asFile.path
+    testLogging { events 'passed', 'failed'; exceptionFormat 'full'; showStandardStreams = true }
+}
+
+loom {
+    mods {
+        kizuna_meridian_updater { sourceSet sourceSets.main }
+        kizuna_meridian_updater_clienttest { sourceSet sourceSets.clienttest }
+    }
+    runs {
+        clientGametest {
+            client()
+            source sourceSets.clienttest
+            runDir providers.gradleProperty('clienttestRunDir').getOrElse('build/clienttest')
+            vmArg '-Dfabric.client.gametest'
+            vmArg '-Dfabric.client.gametest.modid=kizuna_meridian_updater_clienttest'
+            programArgs '--width', '1280', '--height', '720'
+        }
+    }
+}
+
+tasks.named('runClientGametest') {
+    doFirst {
+        def directory = file(providers.gradleProperty('clienttestRunDir').getOrElse('build/clienttest'))
+        directory.mkdirs()
+        new File(directory, 'options.txt').text = 'onboardAccessibility:false\nlang:zh_cn\n'
+    }
+}

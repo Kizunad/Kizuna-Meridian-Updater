@@ -1,0 +1,276 @@
+package dev.kizuna.meridian.updater.clienttest;
+
+import com.sun.net.httpserver.HttpServer;
+import dev.kizuna.meridian.updater.client.UpdateScreen;
+import dev.kizuna.meridian.updater.client.UpdaterClient;
+import dev.kizuna.meridian.updater.core.Check;
+import dev.kizuna.meridian.updater.core.Json;
+import dev.kizuna.meridian.updater.core.LocalMod;
+import dev.kizuna.meridian.updater.core.Manifest;
+import dev.kizuna.meridian.updater.core.Updater;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
+import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
+import net.fabricmc.fabric.api.client.gametest.v1.screenshot.TestScreenshotOptions;
+import net.fabricmc.fabric.api.client.screen.v1.Screens;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.AbstractButton;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.input.KeyEvent;
+import org.lwjgl.glfw.GLFW;
+import net.minecraft.client.gui.screens.TitleScreen;
+
+/**
+ * 客户端验收：本地 HTTP 挂测试签名清单，主菜单出现「模组更新（N）」，打开清单页截图，点「全部更新」下好，
+ * 再把清单改一个字节，清单页写「清单签名不对，没有更新」。测试密钥现生成，官方公钥不动。
+ */
+public final class UpdaterMenuClientTest implements FabricClientGameTest {
+    /** 运行目录是 build/<名字>，结果写到 build/ 下固定位置给 kz 判。 */
+    private static final Path REPORT = Path.of("..", "updater-clienttest-results.txt");
+    private final Map<String, byte[]> served = new ConcurrentHashMap<>();
+    private final List<String> notes = new ArrayList<>();
+
+    @Override
+    public void runTest(ClientGameTestContext context) {
+        try {
+            run(context);
+            write("success=true");
+        } catch (Throwable failure) {
+            write("success=false\n" + failure);
+            if (failure instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            throw new AssertionError(failure);
+        }
+    }
+
+    private void run(ClientGameTestContext context) throws Exception {
+        keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] encoded = keys.getPublic().getEncoded();
+        var publicKey = Manifest.publicKey(Base64.getEncoder().encodeToString(
+                Arrays.copyOfRange(encoded, encoded.length - 32, encoded.length)));
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            byte[] body = served.get(exchange.getRequestURI().getPath());
+            exchange.sendResponseHeaders(body == null ? 404 : 200, body == null ? -1 : body.length);
+            if (body != null) {
+                exchange.getResponseBody().write(body);
+            }
+            exchange.close();
+        });
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            Path mods = Path.of("updater-test-mods").toAbsolutePath();
+            deleteTree(mods);
+            Files.createDirectories(mods);
+            // 本机：铜钱（最新）、经脉框架（内容旧了，版本号没变）、已下架的旧附属。
+            Files.write(mods.resolve("kizuna-meridian-currency-addon-0.1.0.jar"), jar("meridian_currency", "铜钱银两", "v1"));
+            Files.write(mods.resolve("kizuna-meridian-mod-framework-fabric-0.1.0.jar"), jar("meridian_framework", "经脉框架", "v1"));
+            Files.write(mods.resolve("kizuna-meridian-old-addon-0.1.0.jar"), jar("meridian_old", "旧附属", "v1"));
+            var mods1 = List.of(
+                    entry(base, "meridian_currency", "铜钱银两", "kizuna-meridian-currency-addon-0.1.0.jar", "both",
+                            jar("meridian_currency", "铜钱银两", "v1"), List.of()),
+                    entry(base, "meridian_framework", "经脉框架", "kizuna-meridian-mod-framework-fabric-0.1.0.jar", "both",
+                            jar("meridian_framework", "经脉框架", "v2" + "x".repeat(40000)),
+                            List.of("修复专用服务器上配置重载", "经脉数据页加注释")),
+                    entry(base, "meridian_ui", "经脉界面", "kizuna-meridian-ui-addon-client-0.1.0.jar", "client",
+                            jar("meridian_ui", "经脉界面", "v1" + "y".repeat(90000)), List.of("新增设置页")),
+                    entry(base, "meridian_server_only", "服务端专用", "server-only-0.1.0.jar", "server",
+                            jar("meridian_server_only", "服务端专用", "v1"), List.of()));
+            publish(mods1, true);
+
+            var updater = new Updater(mods, base + "/index.json", publicKey, true, "26.2");
+            UpdaterClient.useForTesting(updater);
+            Check check = UpdaterClient.recheck().join();
+            note("分类：" + Updater.describe(check));
+            if (check.status() != Check.Status.OK || check.actionable().size() != 3) {
+                throw new AssertionError("应有 3 项要处理（更新、新增、下架），实际 " + check.status() + " " + Updater.describe(check));
+            }
+
+            context.setScreen(TitleScreen::new);
+            context.waitFor(client -> menuButton(client) != null);
+            String label = context.computeOnClient(client -> menuButton(client).getMessage().getString());
+            note("主菜单按钮：" + label);
+            if (!label.equals("模组更新（3）")) {
+                throw new AssertionError("按钮文字是 " + label);
+            }
+            context.takeScreenshot(TestScreenshotOptions.of("updater-title-menu").disableCounterPrefix());
+
+            context.runOnClient(client -> press(menuButton(client)));
+            context.waitForScreen(UpdateScreen.class);
+            context.waitTicks(5);
+            context.takeScreenshot(TestScreenshotOptions.of("updater-list").disableCounterPrefix());
+
+            context.runOnClient(client -> press(screenButton(client, "全部更新")));
+            context.waitFor(client -> updater.pending(), 20 * 60);
+            context.waitTicks(5);
+            context.takeScreenshot(TestScreenshotOptions.of("updater-ready").disableCounterPrefix());
+            var plan = Json.object(Files.readString(updater.dirs().pending()));
+            note("pending.json：install " + Json.list(plan, "install").size() + "，remove " + Json.list(plan, "remove"));
+            for (Object item : Json.list(plan, "install")) {
+                var install = Json.asObject(item, "install");
+                Path staged = updater.dirs().staging().resolve(Json.string(install, "file"));
+                if (!LocalMod.sha256(staged).equals(Json.string(install, "sha256"))) {
+                    throw new AssertionError("staging 指纹不对：" + staged);
+                }
+            }
+            // 不真退出：撤掉计划，免得测试进程退出时换掉测试 mods/。
+            updater.cancelPending();
+
+            // 清单被改了一个字节：清单页写清楚，不静默。
+            publish(mods1, false);
+            Check bad = UpdaterClient.recheck().join();
+            if (bad.status() != Check.Status.BAD_SIGNATURE) {
+                throw new AssertionError("改过的清单应验签失败，实际 " + bad.status());
+            }
+            context.setScreen(TitleScreen::new);
+            context.waitFor(client -> menuButton(client) != null
+                    && menuButton(client).getMessage().getString().equals("模组更新（！）"));
+            context.runOnClient(client -> press(menuButton(client)));
+            context.waitForScreen(UpdateScreen.class);
+            context.waitTicks(5);
+            context.takeScreenshot(TestScreenshotOptions.of("updater-bad-signature").disableCounterPrefix());
+            note("验签失败页已截图");
+
+            // 「稍后」回主菜单（客户端测试框架要求结束时停在主菜单）。
+            context.runOnClient(client -> press(screenButton(client, "稍后")));
+            context.waitForScreen(TitleScreen.class);
+            note("点「稍后」回到主菜单");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void press(AbstractButton button) {
+        if (button == null || !button.active || !button.visible) {
+            throw new AssertionError("按钮不在或不能点：" + button);
+        }
+        button.onPress(new KeyEvent(GLFW.GLFW_KEY_ENTER, 0, 0));
+    }
+
+    private static AbstractButton screenButton(Minecraft client, String text) {
+        return client.gui.screen().children().stream()
+                .filter(child -> child instanceof AbstractButton button && button.getMessage().getString().equals(text))
+                .map(AbstractButton.class::cast).findFirst().orElse(null);
+    }
+
+    private static Button menuButton(Minecraft client) {
+        if (!(client.gui.screen() instanceof TitleScreen screen)) {
+            return null;
+        }
+        return Screens.getWidgets(screen).stream()
+                .filter(widget -> widget instanceof Button button
+                        && button.getMessage().getString().startsWith("模组更新"))
+                .map(Button.class::cast).findFirst().orElse(null);
+    }
+
+    private void publish(List<Map<String, Object>> entries, boolean signCorrectly) throws Exception {
+        var manifest = new LinkedHashMap<String, Object>();
+        manifest.put("format", 1L);
+        manifest.put("release", "0.1.2");
+        manifest.put("published", "2026-12-03T00:00:00Z");
+        manifest.put("minecraft", "26.2");
+        manifest.put("fabricLoader", "0.20.1");
+        manifest.put("mods", entries);
+        manifest.put("retired", List.of("meridian_old"));
+        byte[] body = Json.write(manifest).getBytes(StandardCharsets.UTF_8);
+        byte[] signature = sign(body);
+        if (!signCorrectly) {
+            body = body.clone();
+            body[body.length / 2] ^= 1;
+        }
+        served.put("/index.json", body);
+        served.put("/index.json.sig", (Base64.getEncoder().encodeToString(signature) + "\n").getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private KeyPair keys;
+
+    private byte[] sign(byte[] body) throws Exception {
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(keys.getPrivate());
+        signer.update(body);
+        return signer.sign();
+    }
+
+    private Map<String, Object> entry(String base, String id, String name, String file, String side, byte[] data,
+                                      List<String> changes) {
+        served.put("/jars/" + file, data);
+        var map = new LinkedHashMap<String, Object>();
+        map.put("id", id);
+        map.put("name", name);
+        map.put("file", file);
+        map.put("version", "0.1.0");
+        map.put("side", side);
+        map.put("sha256", HexFormat.of().formatHex(sha256(data)));
+        map.put("size", (long) data.length);
+        map.put("url", base + "/jars/" + file);
+        map.put("changes", changes);
+        return map;
+    }
+
+    private static byte[] sha256(byte[] data) {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256").digest(data);
+        } catch (Exception impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static byte[] jar(String id, String name, String filler) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var zip = new ZipOutputStream(bytes)) {
+            zip.putNextEntry(new ZipEntry("fabric.mod.json"));
+            zip.write(("{\"schemaVersion\":1,\"id\":\"" + id + "\",\"name\":\"" + name + "\",\"version\":\"0.1.0\"}")
+                    .getBytes(StandardCharsets.UTF_8));
+            zip.putNextEntry(new ZipEntry("filler.txt"));
+            zip.write(filler.getBytes(StandardCharsets.UTF_8));
+        }
+        return bytes.toByteArray();
+    }
+
+    private void note(String line) {
+        notes.add(line);
+        Updater.LOG.info("[clienttest] {}", line);
+    }
+
+    private void write(String head) {
+        try {
+            Files.writeString(REPORT, head + "\n" + String.join("\n", notes) + "\n", StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            // 报告写不了时 kz 会判失败。
+        }
+    }
+
+    private static void deleteTree(Path root) throws IOException {
+        if (!Files.exists(root)) {
+            return;
+        }
+        try (var stream = Files.walk(root)) {
+            for (Path path : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.delete(path);
+            }
+        }
+    }
+}
