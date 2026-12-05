@@ -35,6 +35,11 @@ public record UpdateDirs(Path mods) {
         return root().resolve("state.json");
     }
 
+    /** 换文件进程从启动到换完一直锁着它；锁着时别的进程不动 staging/、pending.json。 */
+    public Path swapLock() {
+        return root().resolve("swap.lock");
+    }
+
     public Path swapLog() {
         return root().resolve("swap.log");
     }

@@ -32,6 +32,7 @@ public final class UpdaterClient implements ClientModInitializer {
     public void onInitializeClient() {
         var config = UpdaterMod.config();
         updater = UpdaterMod.createUpdater(true, config.manifestUrl());
+        updater.warnIfSwapRunning();
         if (updater.pending()) {
             // 上次下好了但没换成（比如没正常退出）：这次退出再换。
             updater.launchSwapperOnExit();
@@ -152,6 +153,7 @@ public final class UpdaterClient implements ClientModInitializer {
                     Json.optString(last, "release", ""), installed);
             case "rolled-back" -> Component.translatable("kizuna_meridian_updater.result.rolled_back");
             case "rollback-failed" -> Component.translatable("kizuna_meridian_updater.result.rollback_failed", error);
+            case "partial" -> Component.translatable("kizuna_meridian_updater.result.partial", error);
             default -> Component.translatable("kizuna_meridian_updater.result.failed", error);
         };
     }

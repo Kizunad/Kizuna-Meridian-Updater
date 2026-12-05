@@ -1,11 +1,15 @@
 package dev.kizuna.meridian.updater.core;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.CopyOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -17,6 +21,7 @@ import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -27,7 +32,10 @@ import java.util.concurrent.TimeUnit;
  *
  * 更新：旧 JAR 和下架的挪进 backup/&lt;时间&gt;/，新的从 staging/ 放进 mods/。
  * 回滚：把上一次放进来的挪进 trash/&lt;时间&gt;/，备份里的挪回 mods/。
- * 每一步记账，中途失败按相反顺序全部换回，不留半新半旧的 mods/。结果写 last.json。
+ * 每一步记账，中途失败按相反顺序全部换回（换回也重试，Windows 文件锁）；实在换不回的写 partial，留着回滚的路。结果写 last.json。
+ *
+ * <p>从启动到换完一直锁着 swap.lock。staging 先核好再等游戏退出：游戏一退就只剩挪文件，
+ * 玩家马上重开游戏时撞上换到一半的窗口尽量短。
  */
 public final class Swapper {
     public static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneOffset.UTC);
@@ -35,13 +43,30 @@ public final class Swapper {
     /** Windows 上进程退出后文件锁偶尔还要一会儿才放，每一步挪文件重试这么久。 */
     private static final Duration MOVE_RETRY = Duration.ofSeconds(20);
     private static final int KEEP_BACKUPS = 3;
+    /** 这两种上一次结果都能回滚：成功的更新、换回没换完的更新。 */
+    public static final Set<String> ROLLBACK_FROM = Set.of("applied", "partial");
     private final UpdateDirs dirs;
     private final Duration moveRetry;
+    private final Mover mover;
     private final Deque<Path[]> done = new ArrayDeque<>();
+    /** 换回时挪不回去的步骤（按记账的先后顺序）。 */
+    private final List<Path[]> stuck = new ArrayList<>();
+    /** precheck 已核过 staging：游戏退出后不再算一遍 SHA-256，只核在不在、大小对不对。 */
+    private boolean stagingVerified;
+
+    /** 挪一个文件；测试用它模拟 Windows 上被占用的文件。 */
+    interface Mover {
+        void move(Path from, Path to, CopyOption... options) throws IOException;
+    }
 
     public Swapper(UpdateDirs dirs, Duration moveRetry) {
+        this(dirs, moveRetry, (from, to, options) -> Files.move(from, to, options));
+    }
+
+    Swapper(UpdateDirs dirs, Duration moveRetry, Mover mover) {
         this.dirs = dirs;
         this.moveRetry = moveRetry;
+        this.mover = mover;
     }
 
     public static void main(String[] args) throws Exception {
@@ -49,24 +74,84 @@ public final class Swapper {
             System.err.println("用法：Swapper <mods 目录> <游戏进程号>");
             System.exit(2);
         }
-        var dirs = new UpdateDirs(Path.of(args[0]).toAbsolutePath());
+        var dirs = new UpdateDirs(Path.of(args[0]).toAbsolutePath().normalize());
         long pid = Long.parseLong(args[1]);
-        log("等游戏进程 " + pid + " 退出");
-        var game = ProcessHandle.of(pid);
-        if (game.isPresent()) {
-            try {
-                game.get().onExit().get(WAIT_FOR_GAME.toSeconds(), TimeUnit.SECONDS);
-            } catch (java.util.concurrent.TimeoutException stillRunning) {
-                log("游戏进程 " + WAIT_FOR_GAME.toMinutes() + " 分钟还没退，这次不换，留到下次退出");
+        Files.createDirectories(dirs.root());
+        try (FileChannel channel = FileChannel.open(dirs.swapLock(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock lock = channel.tryLock()) {
+            if (lock == null) {
+                log("另一个换文件进程正在跑，这次不换");
                 System.exit(1);
             }
+            var swapper = new Swapper(dirs, MOVE_RETRY);
+            Map<String, Object> early = swapper.precheck();
+            if (early != null) {
+                log("结果：" + early.get("status") + " " + Json.optString(early, "error", ""));
+                return;
+            }
+            log("等游戏进程 " + pid + " 退出");
+            var game = ProcessHandle.of(pid);
+            if (game.isPresent()) {
+                try {
+                    game.get().onExit().get(WAIT_FOR_GAME.toSeconds(), TimeUnit.SECONDS);
+                } catch (java.util.concurrent.TimeoutException stillRunning) {
+                    log("游戏进程 " + WAIT_FOR_GAME.toMinutes() + " 分钟还没退，这次不换，留到下次退出");
+                    System.exit(1);
+                }
+            }
+            Map<String, Object> result = swapper.run();
+            log("结果：" + result.get("status") + " " + Json.optString(result, "error", ""));
         }
-        Map<String, Object> result = new Swapper(dirs, MOVE_RETRY).run();
-        log("结果：" + result.get("status") + " " + Json.optString(result, "error", ""));
     }
 
     private static void log(String line) {
         System.out.println(Instant.now() + " " + line);
+    }
+
+    /**
+     * 等游戏退出之前先核 staging：对不上当场写 failed、清掉计划，返回结果；都对（或不是更新计划）返回 null。
+     */
+    Map<String, Object> precheck() throws IOException {
+        if (!Files.isRegularFile(dirs.pending())) {
+            return null;
+        }
+        Map<String, Object> plan;
+        try {
+            plan = Json.object(Files.readString(dirs.pending(), StandardCharsets.UTF_8));
+        } catch (IllegalArgumentException broken) {
+            return null;
+        }
+        if (!"update".equals(Json.optString(plan, "kind", ""))) {
+            return null;
+        }
+        try {
+            verifyStaging(plan, true);
+        } catch (IOException | RuntimeException failure) {
+            Map<String, Object> result = result("failed", failure.getMessage() + "；mods/ 没动");
+            result.put("kind", "update");
+            result.put("release", Json.optString(plan, "release", ""));
+            result.put("installed", List.of());
+            result.put("removed", List.of());
+            return finish(result, true);
+        }
+        stagingVerified = true;
+        return null;
+    }
+
+    /** 核 staging 里每个要放进来的文件；full 时算 SHA-256，否则只核在不在、字节数。 */
+    private List<Map<String, Object>> verifyStaging(Map<String, Object> plan, boolean full) throws IOException {
+        var installs = new ArrayList<Map<String, Object>>();
+        for (Object item : Json.list(plan, "install")) {
+            var install = Json.asObject(item, "install 的一项");
+            String file = safeName(Json.string(install, "file"));
+            Path staged = dirs.staging().resolve(file);
+            if (!Files.isRegularFile(staged) || Files.size(staged) != Json.number(install, "size")
+                    || (full && !LocalMod.sha256(staged).equals(Json.string(install, "sha256")))) {
+                throw new IOException("staging 里的 " + file + " 和计划对不上");
+            }
+            installs.add(install);
+        }
+        return installs;
     }
 
     /** 读 pending.json 照做，写 last.json，返回写进去的结果。没有 pending.json 时什么都不做。 */
@@ -98,21 +183,11 @@ public final class Swapper {
         result.put("release", Json.optString(plan, "release", ""));
         result.put("backup", dirs.root().relativize(backup).toString().replace('\\', '/'));
         try {
-            // 动手前再核一遍下好的文件：从下载到退出之间可能隔了很久。
-            var installs = new ArrayList<Map<String, Object>>();
-            for (Object item : Json.list(plan, "install")) {
-                var install = Json.asObject(item, "install 的一项");
-                String file = safeName(Json.string(install, "file"));
-                Path staged = dirs.staging().resolve(file);
-                if (!Files.isRegularFile(staged) || Files.size(staged) != Json.number(install, "size")
-                        || !LocalMod.sha256(staged).equals(Json.string(install, "sha256"))) {
-                    throw new IOException("staging 里的 " + file + " 和计划对不上");
-                }
-                installs.add(install);
-            }
+            // 动手前再核一遍下好的文件：从下载到退出之间可能隔了很久（precheck 核过的这里只核大小）。
+            var installs = verifyStaging(plan, !stagingVerified);
             Files.createDirectories(backup);
             for (Object item : Json.list(plan, "remove")) {
-                String file = safeName(String.valueOf(item));
+                String file = localName(String.valueOf(item));
                 Path current = dirs.mods().resolve(file);
                 if (Files.exists(current)) {
                     move(current, backup.resolve(file));
@@ -132,12 +207,23 @@ public final class Swapper {
             }
         } catch (IOException | RuntimeException failure) {
             String undo = undo();
-            result.put("status", "failed");
-            result.put("error", failure.getMessage() + (undo.isEmpty() ? "；已全部换回" : "；换回时出错：" + undo));
             installed.clear();
             removed.clear();
             if (undo.isEmpty()) {
+                result.put("status", "failed");
+                result.put("error", failure.getMessage() + "；已全部换回");
                 deleteTree(backup);
+            } else {
+                // 换不回：照实记下现在 mods/ 里哪些是新放进来的、哪些旧的还在备份里，回滚照这份记录换回更新前。
+                for (Path[] step : stuck) {
+                    if (step[0].getParent().equals(dirs.staging())) {
+                        installed.add(step[1].getFileName().toString());
+                    } else if (step[1].getParent().equals(backup)) {
+                        removed.add(step[0].getFileName().toString());
+                    }
+                }
+                result.put("status", "partial");
+                result.put("error", failure.getMessage() + "；换回时出错：" + undo + "；可以在清单页回滚到更新前");
             }
         }
         result.put("installed", installed);
@@ -155,7 +241,7 @@ public final class Swapper {
         } catch (IOException | IllegalArgumentException missing) {
             return finish(result("rollback-failed", "没有上一次更新的记录"), true);
         }
-        if (!"applied".equals(last.get("status")) || !(last.get("backup") instanceof String backupName)) {
+        if (!ROLLBACK_FROM.contains(String.valueOf(last.get("status"))) || !(last.get("backup") instanceof String backupName)) {
             return finish(result("rollback-failed", "上一次不是成功的更新，没东西可回滚"), true);
         }
         Path backup = dirs.root().resolve(backupName).normalize();
@@ -177,7 +263,7 @@ public final class Swapper {
                 }
             }
             for (Object item : Json.list(last, "removed")) {
-                String file = safeName(String.valueOf(item));
+                String file = localName(String.valueOf(item));
                 Path target = dirs.mods().resolve(file);
                 if (Files.exists(target)) {
                     throw new IOException("mods/ 里已经有 " + file + "，不覆盖");
@@ -226,22 +312,27 @@ public final class Swapper {
 
     /** 挪一个文件并记账；被占用时重试一会儿（Windows 文件锁）。 */
     private void move(Path from, Path to) throws IOException {
+        moveRetrying(from, to);
+        done.push(new Path[]{from, to});
+    }
+
+    private void moveRetrying(Path from, Path to) throws IOException {
+        long sleep = Math.clamp(moveRetry.toMillis() / 4, 1, 500);
         long deadline = System.nanoTime() + moveRetry.toNanos();
         while (true) {
             try {
                 try {
-                    Files.move(from, to, StandardCopyOption.ATOMIC_MOVE);
+                    mover.move(from, to, StandardCopyOption.ATOMIC_MOVE);
                 } catch (AtomicMoveNotSupportedException crossDevice) {
-                    Files.move(from, to);
+                    mover.move(from, to);
                 }
-                done.push(new Path[]{from, to});
                 return;
             } catch (IOException busy) {
                 if (System.nanoTime() > deadline || !Files.exists(from) || Files.exists(to)) {
                     throw new IOException("挪不动 " + from.getFileName() + "：" + busy, busy);
                 }
                 try {
-                    Thread.sleep(500);
+                    Thread.sleep(sleep);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw busy;
@@ -250,15 +341,17 @@ public final class Swapper {
         }
     }
 
-    /** 按相反顺序把记过账的挪回去；返回出错说明，空串表示全换回了。 */
+    /** 按相反顺序把记过账的挪回去（同样重试）；返回出错说明，空串表示全换回了。挪不回的步骤记进 stuck。 */
     private String undo() {
         var problems = new ArrayList<String>();
+        stuck.clear();
         while (!done.isEmpty()) {
             Path[] step = done.pop();
             try {
-                Files.move(step[1], step[0]);
+                moveRetrying(step[1], step[0]);
             } catch (IOException failure) {
                 problems.add(step[1].getFileName() + "：" + failure);
+                stuck.addFirst(step);
             }
         }
         return String.join("；", problems);
@@ -283,6 +376,19 @@ public final class Swapper {
             candidate = base.resolveSibling(base.getFileName() + "-" + i);
         }
         return candidate;
+    }
+
+    /**
+     * 本机 mods/ 里的文件名：Fabric 只读一层，所以只要求是一层的 .jar 文件名（可以有空格、括号、中文），
+     * 挡掉路径分隔、盘符、. 和 ..。清单给的名字仍用更严的 safeName。
+     */
+    public static String localName(String file) {
+        if (file == null || file.isEmpty() || file.length() > 255 || !file.endsWith(".jar")
+                || file.indexOf('/') >= 0 || file.indexOf('\\') >= 0 || file.indexOf(':') >= 0 || file.indexOf('\0') >= 0
+                || file.equals(".") || file.equals("..")) {
+            throw new IllegalArgumentException("文件名不合法：" + file);
+        }
+        return file;
     }
 
     static String safeName(String file) {

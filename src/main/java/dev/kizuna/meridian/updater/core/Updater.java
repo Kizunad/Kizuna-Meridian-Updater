@@ -2,10 +2,14 @@ package dev.kizuna.meridian.updater.core;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.PublicKey;
 import java.time.Duration;
 import java.time.Instant;
@@ -14,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,13 +29,19 @@ import org.slf4j.LoggerFactory;
 public final class Updater {
     public static final Logger LOG = LoggerFactory.getLogger("kizuna_meridian_updater");
     private static final Duration MANIFEST_TIMEOUT = Duration.ofSeconds(5);
-    private static final Duration JAR_TIMEOUT = Duration.ofMinutes(5);
+    /** JAR：等响应头、以及正文多久没来字节算卡住（不是整份的总时限，慢网也能下完）。 */
+    private static final Duration JAR_TIMEOUT = Duration.ofSeconds(60);
+    /** 清单签名对不上时隔这么久重拉一次：发版时清单和签名不是同一刻换上去的。 */
+    private static final Duration SIGNATURE_RETRY = Duration.ofSeconds(2);
     private static final long MANIFEST_LIMIT = 4L * 1024 * 1024;
     private final UpdateDirs dirs;
     private final URI manifestUri;
     private final PublicKey key;
     private final boolean client;
     private final String minecraft;
+    private final AtomicBoolean downloading = new AtomicBoolean();
+    private volatile Progress downloadProgress;
+    private volatile String lastDownloadFailure;
 
     public Updater(Path mods, String manifestUrl, PublicKey key, boolean client, String minecraft) {
         this.dirs = new UpdateDirs(mods.toAbsolutePath().normalize());
@@ -46,27 +57,36 @@ public final class Updater {
 
     /** 拉清单、验签、扫 mods/、逐个比。连不上返回 OFFLINE，不抛。 */
     public Check check() {
-        Fetcher fetcher;
-        byte[] body;
-        String signature;
-        try {
-            fetcher = new Fetcher(manifestUri);
-            body = fetcher.get(manifestUri, MANIFEST_LIMIT, MANIFEST_TIMEOUT);
-            signature = new String(fetcher.get(URI.create(manifestUri + ".sig"), 1024, MANIFEST_TIMEOUT),
-                    StandardCharsets.US_ASCII);
-        } catch (IOException | RuntimeException offline) {
-            LOG.info("模组更新：拉不到清单（{}），这次不查", offline.toString());
-            return Check.failed(Check.Status.OFFLINE, String.valueOf(offline.getMessage()));
-        }
-        Manifest manifest;
-        try {
-            manifest = Manifest.verifyAndParse(body, signature, key);
-        } catch (Manifest.BadSignature bad) {
-            LOG.warn("模组更新：{}，不更新", bad.getMessage());
-            return Check.failed(Check.Status.BAD_SIGNATURE, "清单签名不对，没有更新");
-        } catch (IllegalArgumentException invalid) {
-            LOG.warn("模组更新：清单签名对但内容不能用：{}", invalid.getMessage());
-            return Check.failed(Check.Status.UNUSABLE, "清单内容不能用：" + invalid.getMessage());
+        Manifest manifest = null;
+        for (int attempt = 1; manifest == null; attempt++) {
+            byte[] body;
+            String signature;
+            try {
+                var fetcher = new Fetcher(manifestUri);
+                body = fetcher.get(manifestUri, MANIFEST_LIMIT, MANIFEST_TIMEOUT);
+                signature = new String(fetcher.get(URI.create(manifestUri + ".sig"), 1024, MANIFEST_TIMEOUT),
+                        StandardCharsets.US_ASCII);
+            } catch (IOException | RuntimeException offline) {
+                LOG.info("模组更新：拉不到清单（{}），这次不查", offline.toString());
+                return Check.failed(Check.Status.OFFLINE, String.valueOf(offline.getMessage()));
+            }
+            try {
+                manifest = Manifest.verifyAndParse(body, signature, key);
+            } catch (Manifest.BadSignature bad) {
+                if (attempt == 1) {
+                    // 发版时清单、签名先后换上去，或者两次请求之间 latest 正好换了版：隔一会儿整对重拉一次。
+                    LOG.info("模组更新：{}，{} 秒后重拉一次", bad.getMessage(), SIGNATURE_RETRY.toSeconds());
+                    if (!pause(SIGNATURE_RETRY)) {
+                        return Check.failed(Check.Status.OFFLINE, "检查被打断");
+                    }
+                    continue;
+                }
+                LOG.warn("模组更新：{}，不更新", bad.getMessage());
+                return Check.failed(Check.Status.BAD_SIGNATURE, "清单签名不对，没有更新");
+            } catch (IllegalArgumentException invalid) {
+                LOG.warn("模组更新：清单签名对但内容不能用：{}", invalid.getMessage());
+                return Check.failed(Check.Status.UNUSABLE, "清单内容不能用：" + invalid.getMessage());
+            }
         }
         if (minecraft != null && !minecraft.equals(manifest.minecraft())) {
             LOG.info("模组更新：清单是 Minecraft {} 的，本机是 {}，不更新", manifest.minecraft(), minecraft);
@@ -85,6 +105,16 @@ public final class Updater {
         } catch (IOException unreadable) {
             LOG.warn("模组更新：读不了 mods/：{}", unreadable.toString());
             return Check.failed(Check.Status.UNUSABLE, "读不了 mods/：" + unreadable.getMessage());
+        }
+    }
+
+    private static boolean pause(Duration duration) {
+        try {
+            Thread.sleep(duration.toMillis());
+            return true;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -108,6 +138,43 @@ public final class Updater {
         if (check.status() != Check.Status.OK || check.actionable().isEmpty()) {
             return "没有要更新的";
         }
+        // 同一时间只许一次下载：清单页关了再开、服务器命令连发，都不能两个线程同时清、写 staging/。
+        if (!downloading.compareAndSet(false, true)) {
+            return "正在下载，等这一次下完";
+        }
+        try {
+            if (swapRunning()) {
+                lastDownloadFailure = "上一次更新正在换文件，等它换完再下";
+                return lastDownloadFailure;
+            }
+            downloadProgress = new Progress(0, check.downloadSize(), "");
+            lastDownloadFailure = null;
+            String failure = downloadOnce(check, value -> {
+                downloadProgress = value;
+                progress.accept(value);
+            });
+            lastDownloadFailure = failure;
+            return failure;
+        } finally {
+            downloading.set(false);
+        }
+    }
+
+    /** 正在下载（任何线程发起的）。清单页关了再开时据此接着显示进度。 */
+    public boolean downloading() {
+        return downloading.get();
+    }
+
+    public Progress downloadProgress() {
+        return downloadProgress;
+    }
+
+    /** 上一次下载失败的原因；成功或还没下过为 null。 */
+    public String lastDownloadFailure() {
+        return lastDownloadFailure;
+    }
+
+    private String downloadOnce(Check check, Consumer<Progress> progress) {
         try {
             Swapper.deleteTree(dirs.staging());
             Files.deleteIfExists(dirs.pending());
@@ -118,7 +185,10 @@ public final class Updater {
             var installs = new ArrayList<Map<String, Object>>();
             var removes = new ArrayList<String>();
             for (var item : check.actionable()) {
-                item.remove().forEach(mod -> removes.add(mod.file()));
+                for (LocalMod mod : item.remove()) {
+                    // 本机文件名不按清单规则核（浏览器存的「x (1).jar」也得能挪走），只挡挪出 mods/ 一层。
+                    removes.add(Swapper.localName(mod.file()));
+                }
                 if (item.downloadSize() == 0) {
                     continue;
                 }
@@ -196,12 +266,18 @@ public final class Updater {
 
     public boolean canRollback() {
         var last = last();
-        return last.isPresent() && "applied".equals(last.get().get("status"))
+        return last.isPresent() && Swapper.ROLLBACK_FROM.contains(String.valueOf(last.get().get("status")))
                 && last.get().get("backup") instanceof String backup && Files.isDirectory(dirs.root().resolve(backup));
     }
 
     /** 排一次回滚，退出后由换文件进程做。 */
     public void requestRollback() throws IOException {
+        if (downloading()) {
+            throw new IOException("正在下载，下完再排回滚");
+        }
+        if (swapRunning()) {
+            throw new IOException("上一次更新正在换文件，等它换完再排回滚");
+        }
         if (!canRollback()) {
             throw new IOException("没有可回滚的上一次更新");
         }
@@ -210,6 +286,37 @@ public final class Updater {
         plan.put("kind", "rollback");
         plan.put("created", Instant.now().toString());
         writeAtomically(dirs.pending(), Json.write(plan));
+    }
+
+    /**
+     * 换文件进程正在跑（它从启动到换完一直锁着 swap.lock）。这时 staging/ 和 pending.json 归它，下载、排回滚都要等；
+     * 游戏启动时碰上，说明这次读到的 mods/ 可能新旧混着。
+     */
+    public boolean swapRunning() {
+        Path lock = dirs.swapLock();
+        if (!Files.exists(lock)) {
+            return false;
+        }
+        try (FileChannel channel = FileChannel.open(lock, StandardOpenOption.WRITE)) {
+            FileLock held = channel.tryLock();
+            if (held == null) {
+                return true;
+            }
+            held.release();
+            return false;
+        } catch (OverlappingFileLockException sameJvm) {
+            return true;
+        } catch (IOException unreadable) {
+            return false;
+        }
+    }
+
+    /** 启动时调：上一次的换文件进程还没换完就提醒一句。 */
+    public void warnIfSwapRunning() {
+        if (swapRunning()) {
+            LOG.warn("模组更新：上一次的换文件进程还在换 mods/，这次启动读到的模组可能新旧混着；等它换完（见 {}）再重启游戏",
+                    dirs.swapLog());
+        }
     }
 
     private String newestSeen() {

@@ -26,5 +26,6 @@
   "kizuna_meridian_updater.result.applied": "已更新到 %s，换了 %s 个文件",
   "kizuna_meridian_updater.result.rolled_back": "已回滚到上一次更新前",
   "kizuna_meridian_updater.result.rollback_failed": "回滚没成，mods 没动：%s",
-  "kizuna_meridian_updater.result.failed": "换文件没成，mods 已换回原样：%s"
+  "kizuna_meridian_updater.result.failed": "换文件没成，mods 已换回原样：%s",
+  "kizuna_meridian_updater.result.partial": "换文件没换完，部分模组新旧混着；在模组更新页点「回滚到上一次」能换回更新前：%s"
 }

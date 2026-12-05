@@ -26,6 +26,7 @@ final class ServerUpdater {
 
     static void initialize(UpdaterConfig config, Updater instance) {
         updater = instance;
+        updater.warnIfSwapRunning();
         if (updater.pending()) {
             updater.launchSwapperOnExit();
         }
@@ -93,6 +94,11 @@ final class ServerUpdater {
     }
 
     private static int rollback(CommandSourceStack source) {
+        // 和 apply 互斥：apply 下载到一半时排回滚，下完会用更新计划把回滚计划盖掉（失败时则把它删掉）。
+        if (!BUSY.compareAndSet(false, true)) {
+            source.sendFailure(Component.literal("模组更新：上一条命令还在跑"));
+            return 0;
+        }
         try {
             updater.requestRollback();
             updater.launchSwapperOnExit();
@@ -101,6 +107,8 @@ final class ServerUpdater {
         } catch (IOException refused) {
             source.sendFailure(Component.literal("模组更新：" + refused.getMessage()));
             return 0;
+        } finally {
+            BUSY.set(false);
         }
     }
 

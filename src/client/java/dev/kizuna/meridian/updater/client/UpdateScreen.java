@@ -28,7 +28,8 @@ public final class UpdateScreen extends Screen {
     private final Screen parent;
     private State state = State.LIST;
     private String message = "";
-    private volatile Updater.Progress progress;
+    /** 这一页发起的下载；关页前别的页发起的看 updater.downloading()。 */
+    private CompletableFuture<String> job;
     private int scroll;
     private Button updateButton;
     private Button rollbackButton;
@@ -40,7 +41,10 @@ public final class UpdateScreen extends Screen {
     public UpdateScreen(Screen parent) {
         super(Component.translatable("kizuna_meridian_updater.title"));
         this.parent = parent;
-        if (UpdaterClient.updater().pending()) {
+        if (UpdaterClient.updater().downloading()) {
+            // 下载中按 Esc 关了页又打开：接着显示进度，不许再点一次下载。
+            state = State.DOWNLOADING;
+        } else if (UpdaterClient.updater().pending()) {
             state = State.READY;
         }
     }
@@ -78,6 +82,17 @@ public final class UpdateScreen extends Screen {
 
     @Override
     public void tick() {
+        Updater updater = UpdaterClient.updater();
+        if (state == State.DOWNLOADING && !updater.downloading() && (job == null || job.isDone())) {
+            // 下载在后台线程里结束了（这一页发起的也好、关页前发起的也好），照结果换状态。
+            String failure = job != null ? job.join() : updater.lastDownloadFailure();
+            if (failure == null && updater.pending()) {
+                state = State.READY;
+            } else {
+                state = State.FAILED;
+                message = failure == null ? "" : failure;
+            }
+        }
         refreshButtons();
     }
 
@@ -97,24 +112,29 @@ public final class UpdateScreen extends Screen {
         if (check == null || UpdaterClient.count(check) == 0) {
             return;
         }
-        state = State.DOWNLOADING;
-        progress = new Updater.Progress(0, check.downloadSize(), "");
-        refreshButtons();
         Updater updater = UpdaterClient.updater();
-        CompletableFuture.supplyAsync(() -> updater.download(check, value -> progress = value), runnable -> {
+        if (updater.downloading()) {
+            state = State.DOWNLOADING;
+            return;
+        }
+        state = State.DOWNLOADING;
+        refreshButtons();
+        job = CompletableFuture.supplyAsync(() -> {
+            String failure = updater.download(check, value -> { });
+            if (failure == null) {
+                updater.launchSwapperOnExit();
+            }
+            return failure;
+        }, runnable -> {
             var thread = new Thread(runnable, "kizuna-updater-download");
             thread.setDaemon(true);
             thread.start();
-        }).thenAccept(failure -> Minecraft.getInstance().execute(() -> {
-            if (failure == null) {
-                updater.launchSwapperOnExit();
-                state = State.READY;
-            } else {
-                state = State.FAILED;
-                message = failure;
-            }
-            refreshButtons();
-        }));
+        });
+    }
+
+    @Override
+    public boolean shouldCloseOnEsc() {
+        return state != State.DOWNLOADING;
     }
 
     private void queueRollback() {
@@ -165,7 +185,7 @@ public final class UpdateScreen extends Screen {
         int bottom = height - FOOTER;
         switch (state) {
             case DOWNLOADING -> {
-                var now = progress;
+                var now = UpdaterClient.updater().downloadProgress();
                 String file = now == null ? "" : now.file();
                 graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.downloading",
                         size(now == null ? 0 : now.done()), size(now == null ? 0 : now.total()), file), width / 2, height / 2, WHITE);

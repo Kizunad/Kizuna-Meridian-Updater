@@ -26,5 +26,6 @@
   "kizuna_meridian_updater.result.applied": "Updated to %s, %s files replaced",
   "kizuna_meridian_updater.result.rolled_back": "Rolled back to before the last update",
   "kizuna_meridian_updater.result.rollback_failed": "Rollback failed, mods untouched: %s",
-  "kizuna_meridian_updater.result.failed": "Swap failed, mods restored: %s"
+  "kizuna_meridian_updater.result.failed": "Swap failed, mods restored: %s",
+  "kizuna_meridian_updater.result.partial": "The update was only partly applied; use \"Roll Back Last\" in the update list to restore the previous mods: %s"
 }

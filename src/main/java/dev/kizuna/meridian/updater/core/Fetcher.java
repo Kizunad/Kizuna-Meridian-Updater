@@ -14,16 +14,32 @@ import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 
 /**
  * 只连固定主机：清单所在主机、GitHub 下载（含跳到 *.githubusercontent.com）和 Modrinth CDN。
  * 全程 HTTPS，跳转自己跟，每一跳都核主机；只有本机回环地址（测试用）许可 http。不带任何遥测头。
+ *
+ * <p>超时：HttpClient 的请求超时只管到收到响应头为止，读正文时不再计时（JDK 拿到头就撤计时器）。
+ * 所以读正文另有看门狗：timeout 这么久一个字节都没来，或者小文件整份超过总时限，就关掉流，读的那头抛 IOException。
  */
 public final class Fetcher {
     private static final Set<String> HOSTS = Set.of("github.com", "cdn.modrinth.com");
     private static final String GITHUB_CONTENT = ".githubusercontent.com";
     private static final int MAX_REDIRECTS = 5;
+    /** 小文件（清单、签名）整份最多读 timeout 的这么多倍，防一点一点地滴。 */
+    private static final int SMALL_TOTAL_FACTOR = 3;
+    private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        var thread = new Thread(runnable, "kizuna-updater-watchdog");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final HttpClient client;
     private final String manifestHost;
 
@@ -52,15 +68,15 @@ public final class Fetcher {
     /** 小文件（清单、签名）整份读进内存，超过 limit 就丢。 */
     public byte[] get(URI uri, long limit, Duration timeout) throws IOException {
         var out = new ByteArrayOutputStream();
-        fetch(uri, limit, timeout, out, null);
+        fetch(uri, limit, timeout, timeout.multipliedBy(SMALL_TOTAL_FACTOR), out, null);
         return out.toByteArray();
     }
 
-    /** 下载到文件，边写边算 SHA-256；返回 SHA-256。长度超过 limit 立刻停。 */
+    /** 下载到文件，边写边算 SHA-256；返回 SHA-256。长度超过 limit 立刻停；timeout 内一个字节都没来也停。 */
     public String download(URI uri, long limit, Duration timeout, Path target, LongConsumer progress) throws IOException {
         var digest = LocalMod.digest();
         try (OutputStream file = Files.newOutputStream(target)) {
-            fetch(uri, limit, timeout, new OutputStream() {
+            fetch(uri, limit, timeout, null, new OutputStream() {
                 @Override
                 public void write(int b) throws IOException {
                     write(new byte[]{(byte) b}, 0, 1);
@@ -76,7 +92,9 @@ public final class Fetcher {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private void fetch(URI uri, long limit, Duration timeout, OutputStream out, LongConsumer progress) throws IOException {
+    /** idle：多久没收到字节算卡住；total：整份读完的总时限，null 表示不限。 */
+    private void fetch(URI uri, long limit, Duration idle, Duration total, OutputStream out, LongConsumer progress)
+            throws IOException {
         URI current = uri;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             try {
@@ -84,7 +102,7 @@ public final class Fetcher {
             } catch (SecurityException refused) {
                 throw new IOException(refused.getMessage(), refused);
             }
-            var request = HttpRequest.newBuilder(current).timeout(timeout).GET()
+            var request = HttpRequest.newBuilder(current).timeout(idle).GET()
                     .header("User-Agent", "Kizuna-Meridian-Updater").build();
             HttpResponse<InputStream> response;
             try {
@@ -105,19 +123,47 @@ public final class Fetcher {
                 response.body().close();
                 throw new IOException("HTTP " + code + "：" + current);
             }
-            long total = 0;
-            try (InputStream in = response.body()) {
+            InputStream in = response.body();
+            var lastData = new AtomicLong(System.nanoTime());
+            var timedOut = new AtomicBoolean();
+            long idleNanos = idle.toNanos();
+            long deadline = total == null ? Long.MAX_VALUE : System.nanoTime() + total.toNanos();
+            long period = Math.clamp(idle.toMillis() / 4, 50, 1000);
+            ScheduledFuture<?> watch = WATCHDOG.scheduleAtFixedRate(() -> {
+                long now = System.nanoTime();
+                if (now - lastData.get() > idleNanos || (total != null && now - deadline > 0)) {
+                    timedOut.set(true);
+                    try {
+                        in.close();
+                    } catch (IOException ignored) {
+                        // 关不掉也无妨：读的那头会看到 timedOut。
+                    }
+                }
+            }, period, period, TimeUnit.MILLISECONDS);
+            long received = 0;
+            try (in) {
                 byte[] buffer = new byte[1 << 16];
                 for (int n; (n = in.read(buffer)) > 0; ) {
-                    total += n;
-                    if (total > limit) {
+                    lastData.set(System.nanoTime());
+                    received += n;
+                    if (received > limit) {
                         throw new IOException("内容比预期大：" + current);
                     }
                     out.write(buffer, 0, n);
                     if (progress != null) {
-                        progress.accept(total);
+                        progress.accept(received);
                     }
                 }
+            } catch (IOException failure) {
+                if (timedOut.get()) {
+                    throw new IOException("下载超时（" + idle.toSeconds() + " 秒没有数据或超过总时限）：" + current, failure);
+                }
+                throw failure;
+            } finally {
+                watch.cancel(false);
+            }
+            if (timedOut.get()) {
+                throw new IOException("下载超时：" + current);
             }
             return;
         }
