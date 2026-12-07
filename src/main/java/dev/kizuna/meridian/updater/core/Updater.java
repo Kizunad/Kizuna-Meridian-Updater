@@ -41,7 +41,7 @@ public final class Updater {
     private final String minecraft;
     private final AtomicBoolean downloading = new AtomicBoolean();
     private volatile Progress downloadProgress;
-    private volatile String lastDownloadFailure;
+    private volatile Reason lastDownloadFailure;
 
     public Updater(Path mods, String manifestUrl, PublicKey key, boolean client, String minecraft) {
         this.dirs = new UpdateDirs(mods.toAbsolutePath().normalize());
@@ -68,7 +68,7 @@ public final class Updater {
                         StandardCharsets.US_ASCII);
             } catch (IOException | RuntimeException offline) {
                 LOG.info("模组更新：拉不到清单（{}），这次不查", offline.toString());
-                return Check.failed(Check.Status.OFFLINE, String.valueOf(offline.getMessage()));
+                return Check.failed(Check.Status.OFFLINE, Reason.from(offline));
             }
             try {
                 manifest = Manifest.verifyAndParse(body, signature, key);
@@ -77,25 +77,26 @@ public final class Updater {
                     // 发版时清单、签名先后换上去，或者两次请求之间 latest 正好换了版：隔一会儿整对重拉一次。
                     LOG.info("模组更新：{}，{} 秒后重拉一次", bad.getMessage(), SIGNATURE_RETRY.toSeconds());
                     if (!pause(SIGNATURE_RETRY)) {
-                        return Check.failed(Check.Status.OFFLINE, "检查被打断");
+                        return Check.failed(Check.Status.OFFLINE, Reason.of("check.interrupted"));
                     }
                     continue;
                 }
                 LOG.warn("模组更新：{}，不更新", bad.getMessage());
-                return Check.failed(Check.Status.BAD_SIGNATURE, "清单签名不对，没有更新");
+                return Check.failed(Check.Status.BAD_SIGNATURE, Reason.of("bad_signature"));
             } catch (IllegalArgumentException invalid) {
                 LOG.warn("模组更新：清单签名对但内容不能用：{}", invalid.getMessage());
-                return Check.failed(Check.Status.UNUSABLE, "清单内容不能用：" + invalid.getMessage());
+                // 解析报错是给开发看的，只进日志；玩家那里只说清单内容不能用。
+                return Check.failed(Check.Status.UNUSABLE, Reason.of("check.unusable_content"));
             }
         }
         if (minecraft != null && !minecraft.equals(manifest.minecraft())) {
             LOG.info("模组更新：清单是 Minecraft {} 的，本机是 {}，不更新", manifest.minecraft(), minecraft);
-            return Check.failed(Check.Status.UNUSABLE, "清单是 Minecraft " + manifest.minecraft() + " 的，本机是 " + minecraft);
+            return Check.failed(Check.Status.UNUSABLE, Reason.of("check.wrong_minecraft", manifest.minecraft(), minecraft));
         }
         String newest = newestSeen();
         if (newest != null && manifest.published().compareTo(newest) < 0) {
             LOG.warn("模组更新：清单发布时间 {} 比见过的 {} 旧，当作回放，不用", manifest.published(), newest);
-            return Check.failed(Check.Status.UNUSABLE, "清单比上次见过的旧，不用");
+            return Check.failed(Check.Status.UNUSABLE, Reason.of("check.older_manifest"));
         }
         remember(manifest.published());
         try {
@@ -104,7 +105,7 @@ public final class Updater {
             return result;
         } catch (IOException unreadable) {
             LOG.warn("模组更新：读不了 mods/：{}", unreadable.toString());
-            return Check.failed(Check.Status.UNUSABLE, "读不了 mods/：" + unreadable.getMessage());
+            return Check.failed(Check.Status.UNUSABLE, Reason.of("check.mods_unreadable", unreadable));
         }
     }
 
@@ -134,22 +135,22 @@ public final class Updater {
      * 把要更新、新增的下到 staging/，逐个核 SHA-256 和字节数；有一个不对就整批作废，不动 mods/。
      * 都对了写 pending.json，返回 null；失败返回原因。
      */
-    public String download(Check check, Consumer<Progress> progress) {
+    public Reason download(Check check, Consumer<Progress> progress) {
         if (check.status() != Check.Status.OK || check.actionable().isEmpty()) {
-            return "没有要更新的";
+            return Reason.of("download.nothing");
         }
         // 同一时间只许一次下载：清单页关了再开、服务器命令连发，都不能两个线程同时清、写 staging/。
         if (!downloading.compareAndSet(false, true)) {
-            return "正在下载，等这一次下完";
+            return Reason.of("download.busy");
         }
         try {
             if (swapRunning()) {
-                lastDownloadFailure = "上一次更新正在换文件，等它换完再下";
+                lastDownloadFailure = Reason.of("download.swap_running");
                 return lastDownloadFailure;
             }
             downloadProgress = new Progress(0, check.downloadSize(), "");
             lastDownloadFailure = null;
-            String failure = downloadOnce(check, value -> {
+            Reason failure = downloadOnce(check, value -> {
                 downloadProgress = value;
                 progress.accept(value);
             });
@@ -170,11 +171,11 @@ public final class Updater {
     }
 
     /** 上一次下载失败的原因；成功或还没下过为 null。 */
-    public String lastDownloadFailure() {
+    public Reason lastDownloadFailure() {
         return lastDownloadFailure;
     }
 
-    private String downloadOnce(Check check, Consumer<Progress> progress) {
+    private Reason downloadOnce(Check check, Consumer<Progress> progress) {
         try {
             Swapper.deleteTree(dirs.staging());
             Files.deleteIfExists(dirs.pending());
@@ -198,7 +199,7 @@ public final class Updater {
                         bytes -> progress.accept(new Progress(before[0] + bytes, total, entry.file())));
                 long size = Files.size(target);
                 if (size != entry.size() || !sha.equals(entry.sha256())) {
-                    throw new IOException(entry.file() + " 的指纹不对（字节数 " + size + "/" + entry.size() + "）");
+                    throw new Reason.Failure(Reason.of("download.fingerprint", entry.file(), size, entry.size()));
                 }
                 before[0] += size;
                 var install = new LinkedHashMap<String, Object>();
@@ -225,7 +226,7 @@ public final class Updater {
             } catch (IOException ignored) {
                 // 下次下载前还会再清一次。
             }
-            return failure.getMessage();
+            return Reason.from(failure);
         }
     }
 
@@ -273,13 +274,13 @@ public final class Updater {
     /** 排一次回滚，退出后由换文件进程做。 */
     public void requestRollback() throws IOException {
         if (downloading()) {
-            throw new IOException("正在下载，下完再排回滚");
+            throw new Reason.Failure(Reason.of("rollback.downloading"));
         }
         if (swapRunning()) {
-            throw new IOException("上一次更新正在换文件，等它换完再排回滚");
+            throw new Reason.Failure(Reason.of("rollback.swap_running"));
         }
         if (!canRollback()) {
-            throw new IOException("没有可回滚的上一次更新");
+            throw new Reason.Failure(Reason.of("rollback.nothing"));
         }
         Swapper.deleteTree(dirs.staging());
         var plan = new LinkedHashMap<String, Object>();

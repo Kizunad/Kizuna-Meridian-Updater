@@ -5,8 +5,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** 一次检查的结果：每个模组一行，外加没查成时的原因。 */
-public record Check(Status status, String message, Manifest manifest, List<Item> items) {
+/** 一次检查的结果：每个模组一行，外加没查成时的原因（查成了为 null）。 */
+public record Check(Status status, Reason reason, Manifest manifest, List<Item> items) {
     public enum Status {
         /** 查成了（items 里可能全是已是最新）。 */
         OK,
@@ -42,8 +42,8 @@ public record Check(Status status, String message, Manifest manifest, List<Item>
         }
     }
 
-    public static Check failed(Status status, String message) {
-        return new Check(status, message, null, List.of());
+    public static Check failed(Status status, Reason reason) {
+        return new Check(status, reason, null, List.of());
     }
 
     public List<Item> actionable() {
@@ -83,6 +83,6 @@ public record Check(Status status, String message, Manifest manifest, List<Item>
                 items.add(new Item(Kind.RETIRED, id, installed.getFirst().name(), null, List.copyOf(installed)));
             }
         }
-        return new Check(Status.OK, "", manifest, List.copyOf(items));
+        return new Check(Status.OK, null, manifest, List.copyOf(items));
     }
 }

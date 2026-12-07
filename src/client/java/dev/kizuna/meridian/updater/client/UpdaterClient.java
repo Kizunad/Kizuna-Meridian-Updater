@@ -1,8 +1,10 @@
 package dev.kizuna.meridian.updater.client;
 
+import dev.kizuna.meridian.updater.Texts;
 import dev.kizuna.meridian.updater.UpdaterMod;
 import dev.kizuna.meridian.updater.core.Check;
 import dev.kizuna.meridian.updater.core.Json;
+import dev.kizuna.meridian.updater.core.Reason;
 import dev.kizuna.meridian.updater.core.Updater;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -147,14 +149,18 @@ public final class UpdaterClient implements ClientModInitializer {
     static Component resultLine(Map<String, Object> last) {
         String status = Json.optString(last, "status", "");
         int installed = Json.list(last, "installed").size();
-        String error = Json.optString(last, "error", "");
+        // 旧版写的 last.json 只有 error（写死的中文），没有 reason：照原文显示。
+        Reason reason = Reason.fromJson(last.get("reason"));
+        Component error = reason != null ? Texts.of(reason) : Component.literal(Json.optString(last, "error", ""));
         return switch (status) {
             case "applied" -> Component.translatable("kizuna_meridian_updater.result.applied",
                     Json.optString(last, "release", ""), installed);
             case "rolled-back" -> Component.translatable("kizuna_meridian_updater.result.rolled_back");
-            case "rollback-failed" -> Component.translatable("kizuna_meridian_updater.result.rollback_failed", error);
+            case "rollback-failed" -> Component.translatable(Json.optBoolean(last, "stuck", false)
+                    ? "kizuna_meridian_updater.result.rollback_stuck" : "kizuna_meridian_updater.result.rollback_failed", error);
             case "partial" -> Component.translatable("kizuna_meridian_updater.result.partial", error);
-            default -> Component.translatable("kizuna_meridian_updater.result.failed", error);
+            default -> Component.translatable(Json.optBoolean(last, "untouched", false)
+                    ? "kizuna_meridian_updater.result.failed_untouched" : "kizuna_meridian_updater.result.failed", error);
         };
     }
 }

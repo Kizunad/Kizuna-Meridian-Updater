@@ -1,6 +1,8 @@
 package dev.kizuna.meridian.updater.client;
 
+import dev.kizuna.meridian.updater.Texts;
 import dev.kizuna.meridian.updater.core.Check;
+import dev.kizuna.meridian.updater.core.Reason;
 import dev.kizuna.meridian.updater.core.Updater;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -27,9 +29,10 @@ public final class UpdateScreen extends Screen {
     private static final int LIST_WIDTH = 360;
     private final Screen parent;
     private State state = State.LIST;
-    private String message = "";
+    /** FAILED 时底部那一句。 */
+    private Component failureLine = Component.empty();
     /** 这一页发起的下载；关页前别的页发起的看 updater.downloading()。 */
-    private CompletableFuture<String> job;
+    private CompletableFuture<Reason> job;
     private int scroll;
     private Button updateButton;
     private Button rollbackButton;
@@ -85,12 +88,12 @@ public final class UpdateScreen extends Screen {
         Updater updater = UpdaterClient.updater();
         if (state == State.DOWNLOADING && !updater.downloading() && (job == null || job.isDone())) {
             // 下载在后台线程里结束了（这一页发起的也好、关页前发起的也好），照结果换状态。
-            String failure = job != null ? job.join() : updater.lastDownloadFailure();
+            Reason failure = job != null ? job.join() : updater.lastDownloadFailure();
             if (failure == null && updater.pending()) {
                 state = State.READY;
             } else {
                 state = State.FAILED;
-                message = failure == null ? "" : failure;
+                failureLine = Component.translatable("kizuna_meridian_updater.download_failed", Texts.of(failure));
             }
         }
         refreshButtons();
@@ -120,7 +123,7 @@ public final class UpdateScreen extends Screen {
         state = State.DOWNLOADING;
         refreshButtons();
         job = CompletableFuture.supplyAsync(() -> {
-            String failure = updater.download(check, value -> { });
+            Reason failure = updater.download(check, value -> { });
             if (failure == null) {
                 updater.launchSwapperOnExit();
             }
@@ -143,8 +146,9 @@ public final class UpdateScreen extends Screen {
             UpdaterClient.updater().launchSwapperOnExit();
             state = State.ROLLBACK_QUEUED;
         } catch (IOException failure) {
+            // 排回滚被拒不是下载作废，用自己那一句。
             state = State.FAILED;
-            message = failure.getMessage();
+            failureLine = Component.translatable("kizuna_meridian_updater.rollback_refused", Texts.of(Reason.from(failure)));
         }
         refreshButtons();
     }
@@ -200,7 +204,7 @@ public final class UpdateScreen extends Screen {
                 graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.rollback_queued"), width / 2, height / 2, WHITE);
                 return;
             }
-            case FAILED -> graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.download_failed", message),
+            case FAILED -> graphics.centeredText(font, failureLine,
                     width / 2, bottom - 12, WHITE);
             default -> {
             }
@@ -237,7 +241,7 @@ public final class UpdateScreen extends Screen {
                     : Component.translatable("kizuna_meridian_updater.current", check.manifest().release());
             case OFFLINE -> Component.translatable("kizuna_meridian_updater.offline");
             case BAD_SIGNATURE -> Component.translatable("kizuna_meridian_updater.bad_signature");
-            case UNUSABLE -> Component.literal(check.message());
+            case UNUSABLE -> Texts.of(check.reason());
         };
     }
 

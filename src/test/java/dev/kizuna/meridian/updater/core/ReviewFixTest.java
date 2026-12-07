@@ -246,12 +246,12 @@ public class ReviewFixTest {
         throttled.add("/jars/changed-0.1.0.jar");
         Updater updater = updater();
         Check check = updater.check();
-        CompletableFuture<String> first = CompletableFuture.supplyAsync(() -> updater.download(check, progress -> { }));
+        CompletableFuture<Reason> first = CompletableFuture.supplyAsync(() -> updater.download(check, progress -> { }));
         waitFor(updater.dirs().staging().resolve("changed-0.1.0.jar"));
-        String second = updater.download(check, progress -> { });
+        Reason second = updater.download(check, progress -> { });
         System.out.println("第二次下载：" + second);
         assertNotNull("下载中再点下载应被拒", second);
-        assertTrue(second, second.contains("正在下载"));
+        assertEquals("download.busy", second.key());
         assertNull("第一次下载不该被第二次搅坏", first.get(30, TimeUnit.SECONDS));
         assertTrue(updater.pending());
     }
@@ -267,14 +267,14 @@ public class ReviewFixTest {
                 + "\"installed\":[],\"removed\":[],\"reported\":true}");
         assertTrue(updater.canRollback());
         Check check = updater.check();
-        CompletableFuture<String> first = CompletableFuture.supplyAsync(() -> updater.download(check, progress -> { }));
+        CompletableFuture<Reason> first = CompletableFuture.supplyAsync(() -> updater.download(check, progress -> { }));
         waitFor(updater.dirs().staging().resolve("changed-0.1.0.jar"));
         try {
             updater.requestRollback();
             fail("下载中排回滚应被拒");
         } catch (IOException expected) {
             System.out.println("下载中排回滚：" + expected.getMessage());
-            assertTrue(expected.getMessage(), expected.getMessage().contains("正在下载"));
+            assertEquals("rollback.downloading", Reason.from(expected).key());
         }
         assertNull(first.get(30, TimeUnit.SECONDS));
         assertTrue(Files.readString(updater.dirs().pending()).contains("\"update\""));
@@ -298,7 +298,11 @@ public class ReviewFixTest {
             assertTrue("staging 不对应当场报，不该先等游戏退出", swapper.waitFor(20, TimeUnit.SECONDS));
             assertTrue(game.isAlive());
             System.out.println("swap.log:\n" + Files.readString(updater.dirs().swapLog()));
-            assertEquals("failed", updater.last().orElseThrow().get("status"));
+            var last = updater.last().orElseThrow();
+            assertEquals("failed", last.get("status"));
+            // 换之前就核出来了：提示要说 mods 没动，原因是语言键。
+            assertEquals(true, last.get("untouched"));
+            assertEquals("swap.staging_mismatch", Reason.fromJson(last.get("reason")).key());
             assertEquals(before, snapshot());
         } finally {
             game.destroy();
@@ -317,10 +321,10 @@ public class ReviewFixTest {
             swapper = updater.startSwapper(game.pid());
             Thread.sleep(2000);
             assertTrue(swapper.isAlive());
-            String again = updater.download(check, progress -> { });
+            Reason again = updater.download(check, progress -> { });
             System.out.println("换文件进程在跑时下载：" + again);
             assertNotNull("换文件进程在跑时不该再动 staging", again);
-            assertTrue(again, again.contains("正在换"));
+            assertEquals("download.swap_running", again.key());
             assertTrue(updater.pending());
         } finally {
             game.destroy();
@@ -400,6 +404,6 @@ public class ReviewFixTest {
         publish();
         badSignaturesLeft.set(1);
         Check check = updater().check();
-        assertEquals(check.message(), Check.Status.OK, check.status());
+        assertEquals(String.valueOf(check.reason()), Check.Status.OK, check.status());
     }
 }

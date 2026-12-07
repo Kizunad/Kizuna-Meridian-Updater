@@ -58,10 +58,10 @@ public final class Fetcher {
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         boolean loopback = host.equals("127.0.0.1") || host.equals("localhost") || host.equals("[::1]");
         if (!scheme.equals("https") && !(scheme.equals("http") && loopback)) {
-            throw new SecurityException("只许 HTTPS：" + uri);
+            throw new Refused(Reason.of("fetch.https_only", uri));
         }
         if (!(HOSTS.contains(host) || host.endsWith(GITHUB_CONTENT) || host.equals(manifestHost))) {
-            throw new SecurityException("不许连的主机：" + host);
+            throw new Refused(Reason.of("fetch.host_refused", host));
         }
     }
 
@@ -99,8 +99,8 @@ public final class Fetcher {
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             try {
                 check(current);
-            } catch (SecurityException refused) {
-                throw new IOException(refused.getMessage(), refused);
+            } catch (Refused refused) {
+                throw new Reason.Failure(refused.reason(), refused);
             }
             var request = HttpRequest.newBuilder(current).timeout(idle).GET()
                     .header("User-Agent", "Kizuna-Meridian-Updater").build();
@@ -109,19 +109,20 @@ public final class Fetcher {
                 response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                throw new IOException("下载被打断", interrupted);
+                throw new Reason.Failure(Reason.of("fetch.interrupted"), interrupted);
             }
             int code = response.statusCode();
             if (code >= 300 && code < 400) {
                 response.body().close();
+                URI from = current;
                 String location = response.headers().firstValue("Location")
-                        .orElseThrow(() -> new IOException("跳转没有 Location"));
+                        .orElseThrow(() -> new Reason.Failure(Reason.of("fetch.no_location", from)));
                 current = current.resolve(location);
                 continue;
             }
             if (code != 200) {
                 response.body().close();
-                throw new IOException("HTTP " + code + "：" + current);
+                throw new Reason.Failure(Reason.of("fetch.http_status", code, current));
             }
             InputStream in = response.body();
             var lastData = new AtomicLong(System.nanoTime());
@@ -147,7 +148,7 @@ public final class Fetcher {
                     lastData.set(System.nanoTime());
                     received += n;
                     if (received > limit) {
-                        throw new IOException("内容比预期大：" + current);
+                        throw new Reason.Failure(Reason.of("fetch.too_large", current));
                     }
                     out.write(buffer, 0, n);
                     if (progress != null) {
@@ -156,17 +157,32 @@ public final class Fetcher {
                 }
             } catch (IOException failure) {
                 if (timedOut.get()) {
-                    throw new IOException("下载超时（" + idle.toSeconds() + " 秒没有数据或超过总时限）：" + current, failure);
+                    throw new Reason.Failure(Reason.of("fetch.timeout", idle.toSeconds(), current), failure);
                 }
                 throw failure;
             } finally {
                 watch.cancel(false);
             }
             if (timedOut.get()) {
-                throw new IOException("下载超时：" + current);
+                throw new Reason.Failure(Reason.of("fetch.timeout", idle.toSeconds(), current));
             }
             return;
         }
-        throw new IOException("跳转太多：" + uri);
+        throw new Reason.Failure(Reason.of("fetch.too_many_redirects", uri));
+    }
+
+    /** 不许连的地址。Updater 把它和连不上一样当作离线。 */
+    static final class Refused extends SecurityException implements Reason.Carrier {
+        private final Reason reason;
+
+        Refused(Reason reason) {
+            super(reason.toString());
+            this.reason = reason;
+        }
+
+        @Override
+        public Reason reason() {
+            return reason;
+        }
     }
 }

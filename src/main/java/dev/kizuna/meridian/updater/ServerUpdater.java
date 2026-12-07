@@ -2,9 +2,14 @@ package dev.kizuna.meridian.updater;
 
 import com.mojang.brigadier.CommandDispatcher;
 import dev.kizuna.meridian.updater.core.Check;
+import dev.kizuna.meridian.updater.core.LocalMod;
+import dev.kizuna.meridian.updater.core.Reason;
 import dev.kizuna.meridian.updater.core.Updater;
 import dev.kizuna.meridian.updater.core.UpdaterConfig;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
@@ -53,10 +58,10 @@ final class ServerUpdater {
 
     private static int check(CommandSourceStack source) {
         if (!BUSY.compareAndSet(false, true)) {
-            source.sendFailure(Component.literal("模组更新：上一条命令还在跑"));
+            source.sendFailure(Texts.key("command.busy"));
             return 0;
         }
-        source.sendSuccess(() -> Component.literal("模组更新：正在拉清单……"), false);
+        source.sendSuccess(() -> Texts.key("command.checking"), false);
         async(updater::check).whenComplete((check, error) -> {
             BUSY.set(false);
             source.getServer().execute(() -> report(source, check));
@@ -66,10 +71,10 @@ final class ServerUpdater {
 
     private static int apply(CommandSourceStack source) {
         if (!BUSY.compareAndSet(false, true)) {
-            source.sendFailure(Component.literal("模组更新：上一条命令还在跑"));
+            source.sendFailure(Texts.key("command.busy"));
             return 0;
         }
-        source.sendSuccess(() -> Component.literal("模组更新：拉清单并下载……"), true);
+        source.sendSuccess(() -> Texts.key("command.applying"), true);
         async(() -> {
             Check check = updater.check();
             log(check);
@@ -77,18 +82,18 @@ final class ServerUpdater {
                 return describe(check);
             }
             if (check.actionable().isEmpty()) {
-                return "模组更新：都是最新，不用换";
+                return Texts.key("command.nothing_to_apply");
             }
-            String failure = updater.download(check, progress -> { });
+            Reason failure = updater.download(check, progress -> { });
             if (failure != null) {
-                return "模组更新：下载作废，mods/ 没动：" + failure;
+                return Texts.key("command.download_failed", Texts.of(failure));
             }
             updater.launchSwapperOnExit();
-            return "模组更新：" + check.actionable().size() + " 项已下好并核过，停服后换（/stop）";
+            return Texts.key("command.ready", check.actionable().size());
         }).whenComplete((line, error) -> {
             BUSY.set(false);
-            String text = error != null ? "模组更新：出错 " + error : line;
-            source.getServer().execute(() -> source.sendSuccess(() -> Component.literal(text), true));
+            Component text = error != null ? Texts.key("command.error", Texts.of(Reason.from(error))) : line;
+            source.getServer().execute(() -> source.sendSuccess(() -> text, true));
         });
         return 1;
     }
@@ -96,16 +101,16 @@ final class ServerUpdater {
     private static int rollback(CommandSourceStack source) {
         // 和 apply 互斥：apply 下载到一半时排回滚，下完会用更新计划把回滚计划盖掉（失败时则把它删掉）。
         if (!BUSY.compareAndSet(false, true)) {
-            source.sendFailure(Component.literal("模组更新：上一条命令还在跑"));
+            source.sendFailure(Texts.key("command.busy"));
             return 0;
         }
         try {
             updater.requestRollback();
             updater.launchSwapperOnExit();
-            source.sendSuccess(() -> Component.literal("模组更新：已排回滚，停服后换回上一次更新前的模组"), true);
+            source.sendSuccess(() -> Texts.key("command.rollback_queued"), true);
             return 1;
         } catch (IOException refused) {
-            source.sendFailure(Component.literal("模组更新：" + refused.getMessage()));
+            source.sendFailure(Texts.key("command.rollback_refused", Texts.of(Reason.from(refused))));
             return 0;
         } finally {
             BUSY.set(false);
@@ -114,33 +119,52 @@ final class ServerUpdater {
 
     private static void report(CommandSourceStack source, Check check) {
         if (check == null) {
-            source.sendFailure(Component.literal("模组更新：检查出错，见日志"));
+            source.sendFailure(Texts.key("command.check_error"));
             return;
         }
         log(check);
-        source.sendSuccess(() -> Component.literal(describe(check)), false);
-        for (String line : Updater.describe(check)) {
-            source.sendSuccess(() -> Component.literal("  " + line), false);
+        source.sendSuccess(() -> describe(check), false);
+        for (Component line : items(check)) {
+            source.sendSuccess(() -> line, false);
         }
     }
 
-    private static String describe(Check check) {
+    private static Component describe(Check check) {
         return switch (check.status()) {
             case OK -> check.actionable().isEmpty()
-                    ? "模组更新：清单 " + check.manifest().release() + "，都是最新"
-                    : "模组更新：清单 " + check.manifest().release() + "，" + check.actionable().size()
-                            + " 项要处理，/kizuna_update apply 下载，停服后换";
-            case OFFLINE -> "模组更新：拉不到清单（" + check.message() + "）";
-            case BAD_SIGNATURE -> "模组更新：清单签名不对，没有更新";
-            case UNUSABLE -> "模组更新：" + check.message();
+                    ? Texts.key("command.current", check.manifest().release())
+                    : Texts.key("command.summary", check.manifest().release(), check.actionable().size());
+            case OFFLINE -> Texts.key("command.offline", Texts.of(check.reason()));
+            case BAD_SIGNATURE -> Texts.key("command.bad_signature");
+            case UNUSABLE -> Texts.key("command.unusable", Texts.of(check.reason()));
         };
+    }
+
+    /** 每个要处理的模组一行：类别、mod ID、新文件名，有要挪走的旧文件再列出来。 */
+    private static List<Component> items(Check check) {
+        var lines = new ArrayList<Component>();
+        for (var item : check.actionable()) {
+            Component kind = Texts.key("kind." + item.kind().name().toLowerCase(Locale.ROOT));
+            String target = item.entry() != null ? item.entry().file() : "";
+            String removed = String.join(", ", item.remove().stream().map(LocalMod::file).toList());
+            if (item.entry() == null) {
+                // 下架、重复：没有新文件，只挪走旧的。
+                lines.add(Texts.key("command.item_move_away", kind, item.id(), removed));
+            } else if (item.remove().isEmpty()) {
+                lines.add(Texts.key("command.item", kind, item.id(), target));
+            } else {
+                lines.add(Texts.key("command.item_replace", kind, item.id(), target, removed));
+            }
+        }
+        return lines;
     }
 
     private static void log(Check check) {
         if (check == null) {
             return;
         }
-        Updater.LOG.info(describe(check));
+        // 专用服务器上 Fabric 会加载各模组的 en_us，日志里是英文；Updater 自己另有中文日志。
+        Updater.LOG.info(describe(check).getString());
         Updater.describe(check).forEach(line -> Updater.LOG.info("  {}", line));
     }
 

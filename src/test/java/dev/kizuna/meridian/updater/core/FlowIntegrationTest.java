@@ -165,7 +165,7 @@ public class FlowIntegrationTest {
         Updater updater = updater();
         Map<String, String> before = snapshot();
         Check check = updater.check();
-        String failure = updater.download(check, progress -> { });
+        Reason failure = updater.download(check, progress -> { });
         System.out.println("作废原因：" + failure);
         assertNotNull(failure);
         assertFalse(updater.pending());
@@ -181,7 +181,7 @@ public class FlowIntegrationTest {
         served.put("/index.json", body);
         Check check = updater().check();
         assertEquals(Check.Status.BAD_SIGNATURE, check.status());
-        assertEquals("清单签名不对，没有更新", check.message());
+        assertEquals("bad_signature", check.reason().key());
     }
 
     @Test
@@ -211,10 +211,11 @@ public class FlowIntegrationTest {
         served.put("/index.json.sig", Fixtures.sign(body).getBytes(StandardCharsets.US_ASCII));
         Updater updater = updater();
         Check check = updater.check();
-        String failure = updater.download(check, progress -> { });
+        Reason failure = updater.download(check, progress -> { });
         System.out.println("名单外主机：" + failure);
         assertNotNull(failure);
-        assertTrue(failure.contains("evil.example"));
+        assertEquals("fetch.host_refused", failure.key());
+        assertTrue(failure.toString(), failure.args().contains("evil.example"));
         assertFalse(updater.pending());
     }
 
@@ -236,6 +237,8 @@ public class FlowIntegrationTest {
         System.out.println("换到一半失败 last.json:\n" + Json.write(last));
         assertEquals("failed", last.get("status"));
         assertTrue(String.valueOf(last.get("error")).contains("已全部换回"));
+        // 玩家看的那句存成语言键：新文件挪不出 staging。
+        assertEquals("swap.move_blocked", Reason.fromJson(last.get("reason")).key());
         assertEquals("全部换回原样", before, snapshot());
         assertFalse(updater.canRollback());
         assertEquals(new ArrayList<>(), last.get("installed"));

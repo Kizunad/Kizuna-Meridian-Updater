@@ -127,7 +127,8 @@ public final class Swapper {
         try {
             verifyStaging(plan, true);
         } catch (IOException | RuntimeException failure) {
-            Map<String, Object> result = result("failed", failure.getMessage() + "；mods/ 没动");
+            Map<String, Object> result = result("failed", failure.getMessage() + "；mods/ 没动", Reason.from(failure));
+            result.put("untouched", true);
             result.put("kind", "update");
             result.put("release", Json.optString(plan, "release", ""));
             result.put("installed", List.of());
@@ -147,7 +148,7 @@ public final class Swapper {
             Path staged = dirs.staging().resolve(file);
             if (!Files.isRegularFile(staged) || Files.size(staged) != Json.number(install, "size")
                     || (full && !LocalMod.sha256(staged).equals(Json.string(install, "sha256")))) {
-                throw new IOException("staging 里的 " + file + " 和计划对不上");
+                throw new Reason.Failure(Reason.of("swap.staging_mismatch", file));
             }
             installs.add(install);
         }
@@ -163,13 +164,13 @@ public final class Swapper {
         try {
             plan = Json.object(Files.readString(dirs.pending(), StandardCharsets.UTF_8));
         } catch (IllegalArgumentException broken) {
-            return finish(result("failed", "pending.json 读不出：" + broken.getMessage()), true);
+            return finish(untouched(result("failed", "pending.json 读不出：" + broken.getMessage(), Reason.of("swap.plan_unreadable"))), true);
         }
         String kind = Json.optString(plan, "kind", "");
         return switch (kind) {
             case "update" -> update(plan);
             case "rollback" -> rollback();
-            default -> finish(result("failed", "不认识的计划 " + kind), true);
+            default -> finish(untouched(result("failed", "不认识的计划 " + kind, Reason.of("swap.plan_unknown", kind))), true);
         };
     }
 
@@ -178,7 +179,7 @@ public final class Swapper {
         Path backup = unique(dirs.backups().resolve(stamp));
         var installed = new ArrayList<String>();
         var removed = new ArrayList<String>();
-        Map<String, Object> result = result("applied", null);
+        Map<String, Object> result = result("applied", null, null);
         result.put("kind", "update");
         result.put("release", Json.optString(plan, "release", ""));
         result.put("backup", dirs.root().relativize(backup).toString().replace('\\', '/'));
@@ -212,6 +213,7 @@ public final class Swapper {
             if (undo.isEmpty()) {
                 result.put("status", "failed");
                 result.put("error", failure.getMessage() + "；已全部换回");
+                result.put("reason", Reason.from(failure).toJson());
                 deleteTree(backup);
             } else {
                 // 换不回：照实记下现在 mods/ 里哪些是新放进来的、哪些旧的还在备份里，回滚照这份记录换回更新前。
@@ -224,6 +226,7 @@ public final class Swapper {
                 }
                 result.put("status", "partial");
                 result.put("error", failure.getMessage() + "；换回时出错：" + undo + "；可以在清单页回滚到更新前");
+                result.put("reason", Reason.from(failure).toJson());
             }
         }
         result.put("installed", installed);
@@ -239,17 +242,17 @@ public final class Swapper {
         try {
             last = Json.object(Files.readString(dirs.last(), StandardCharsets.UTF_8));
         } catch (IOException | IllegalArgumentException missing) {
-            return finish(result("rollback-failed", "没有上一次更新的记录"), true);
+            return finish(result("rollback-failed", "没有上一次更新的记录", Reason.of("rollback.no_record")), true);
         }
         if (!ROLLBACK_FROM.contains(String.valueOf(last.get("status"))) || !(last.get("backup") instanceof String backupName)) {
-            return finish(result("rollback-failed", "上一次不是成功的更新，没东西可回滚"), true);
+            return finish(result("rollback-failed", "上一次不是成功的更新，没东西可回滚", Reason.of("rollback.not_update")), true);
         }
         Path backup = dirs.root().resolve(backupName).normalize();
         if (!backup.startsWith(dirs.backups()) || !Files.isDirectory(backup)) {
-            return finish(result("rollback-failed", "备份目录不在了：" + backupName), true);
+            return finish(result("rollback-failed", "备份目录不在了：" + backupName, Reason.of("rollback.backup_missing", backupName)), true);
         }
         Path trash = unique(dirs.trash().resolve(STAMP.format(Instant.now())));
-        Map<String, Object> result = result("rolled-back", null);
+        Map<String, Object> result = result("rolled-back", null, null);
         result.put("kind", "rollback");
         result.put("release", Json.optString(last, "release", ""));
         result.put("undid", last.get("installed"));
@@ -266,7 +269,7 @@ public final class Swapper {
                 String file = localName(String.valueOf(item));
                 Path target = dirs.mods().resolve(file);
                 if (Files.exists(target)) {
-                    throw new IOException("mods/ 里已经有 " + file + "，不覆盖");
+                    throw new Reason.Failure(Reason.of("rollback.target_exists", file));
                 }
                 move(backup.resolve(file), target);
             }
@@ -274,6 +277,11 @@ public final class Swapper {
             String undo = undo();
             result.put("status", "rollback-failed");
             result.put("error", failure.getMessage() + (undo.isEmpty() ? "；已全部换回" : "；换回时出错：" + undo));
+            result.put("reason", Reason.from(failure).toJson());
+            if (!undo.isEmpty()) {
+                // 回滚挪了一半又换不回：mods/ 新旧混着，不能再说「没动」。
+                result.put("stuck", true);
+            }
             if (undo.isEmpty()) {
                 deleteTree(trash);
             }
@@ -283,12 +291,16 @@ public final class Swapper {
         return finish(result, true);
     }
 
-    private Map<String, Object> result(String status, String error) {
+    /** error 是写进日志的说明；reason 是玩家看的那句（语言键加参数），游戏读 last.json 时按它翻译。 */
+    private Map<String, Object> result(String status, String error, Reason reason) {
         var result = new LinkedHashMap<String, Object>();
         result.put("status", status);
         result.put("time", Instant.now().toString());
         if (error != null) {
             result.put("error", error);
+        }
+        if (reason != null) {
+            result.put("reason", reason.toJson());
         }
         result.put("reported", false);
         return result;
@@ -329,7 +341,7 @@ public final class Swapper {
                 return;
             } catch (IOException busy) {
                 if (System.nanoTime() > deadline || !Files.exists(from) || Files.exists(to)) {
-                    throw new IOException("挪不动 " + from.getFileName() + "：" + busy, busy);
+                    throw new Reason.Failure(Reason.of("swap.move_blocked", from.getFileName(), busy), busy);
                 }
                 try {
                     Thread.sleep(sleep);
@@ -386,16 +398,22 @@ public final class Swapper {
         if (file == null || file.isEmpty() || file.length() > 255 || !file.endsWith(".jar")
                 || file.indexOf('/') >= 0 || file.indexOf('\\') >= 0 || file.indexOf(':') >= 0 || file.indexOf('\0') >= 0
                 || file.equals(".") || file.equals("..")) {
-            throw new IllegalArgumentException("文件名不合法：" + file);
+            throw new Reason.Invalid(Reason.of("swap.bad_name", file));
         }
         return file;
     }
 
     static String safeName(String file) {
         if (!ManifestEntry.FILE_NAME.matcher(file).matches()) {
-            throw new IllegalArgumentException("文件名不合法：" + file);
+            throw new Reason.Invalid(Reason.of("swap.bad_name", file));
         }
         return file;
+    }
+
+    /** 换文件前就没成：mods/ 一个文件都没动过。 */
+    private static Map<String, Object> untouched(Map<String, Object> result) {
+        result.put("untouched", true);
+        return result;
     }
 
     static void deleteTree(Path root) throws IOException {
