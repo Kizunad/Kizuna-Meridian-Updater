@@ -37,6 +37,7 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.input.KeyEvent;
 import org.lwjgl.glfw.GLFW;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.util.FormattedCharSequence;
 
 /**
  * 客户端验收：本地 HTTP 挂测试签名清单。先是都最新：主菜单仍有不带数字的「模组更新」，清单页「再查一遍」；
@@ -169,6 +170,9 @@ public final class UpdaterMenuClientTest implements FabricClientGameTest {
             // 不真退出：撤掉计划，免得测试进程退出时换掉测试 mods/。
             updater.cancelPending();
 
+            failedDownload(context, updater);
+            rollbackQueued(context, updater);
+
             // 清单被改了一个字节：清单页写清楚，不静默。
             publish(mods1, false);
             Check bad = UpdaterClient.recheck().join();
@@ -191,6 +195,105 @@ public final class UpdaterMenuClientTest implements FabricClientGameTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    private static String plain(FormattedCharSequence line) {
+        var text = new StringBuilder();
+        line.accept((index, style, codePoint) -> {
+            text.appendCodePoint(codePoint);
+            return true;
+        });
+        return text.toString();
+    }
+
+    /** 下到的文件和清单指纹对不上：最长的那句失败提示。1280×720 拍一张，缩到最小 320 宽核换行再拍一张。 */
+    private void failedDownload(ClientGameTestContext context, Updater updater) {
+        String path = "/jars/kizuna-meridian-mod-framework-fabric-0.1.0.jar";
+        byte[] good = served.get(path);
+        byte[] wrong = good.clone();
+        wrong[wrong.length / 2] ^= 1;
+        served.put(path, wrong);
+        openList(context);
+        context.runOnClient(client -> press(screenButton(client, "全部更新")));
+        context.waitFor(client -> client.gui.screen() instanceof UpdateScreen screen
+                && !screen.failureLine().getString().isEmpty(), 20 * 60);
+        context.waitTicks(5);
+        context.takeScreenshot(TestScreenshotOptions.of("updater-failed").disableCounterPrefix());
+
+        context.getInput().resizeWindow(640, 480);
+        context.waitTicks(10);
+        String report = context.computeOnClient(client -> {
+            var screen = (UpdateScreen) client.gui.screen();
+            if (screen.width != 320) {
+                throw new AssertionError("界面宽应是 320，实际 " + screen.width);
+            }
+            String full = screen.failureLine().getString();
+            if (!full.startsWith("下载失败") || !full.contains("指纹")) {
+                throw new AssertionError("应是下载失败 + 指纹不符，实际 " + full);
+            }
+            var lines = screen.wrap(screen.failureLine());
+            var widths = new ArrayList<Integer>();
+            var drawn = new StringBuilder();
+            for (var line : lines) {
+                int width = client.font.width(line);
+                if (width > screen.messageWidth() || screen.messageWidth() > screen.width) {
+                    throw new AssertionError("这一行宽 " + width + "，可用 " + screen.messageWidth() + "：" + full);
+                }
+                widths.add(width);
+                line.accept((index, style, codePoint) -> {
+                    drawn.appendCodePoint(codePoint);
+                    return true;
+                });
+            }
+            String name = path.substring(path.lastIndexOf('/') + 1);
+            if (lines.stream().noneMatch(line -> plain(line).contains(name))) {
+                throw new AssertionError("文件名应整段在同一行：" + full);
+            }
+            if (lines.size() < 2 || lines.size() > 3) {
+                throw new AssertionError("应换成 2 到 3 行，实际 " + lines.size() + "：" + full);
+            }
+            if (!drawn.toString().replace(" ", "").equals(full.replace(" ", ""))) {
+                throw new AssertionError("换行后文字少了：" + drawn);
+            }
+            return "320 宽失败提示 " + lines.size() + " 行，各宽 " + widths + "，可用 " + screen.messageWidth() + "：" + full;
+        });
+        note(report);
+        context.takeScreenshot(TestScreenshotOptions.of("updater-failed-320").disableCounterPrefix());
+        context.getInput().resizeWindow(1280, 720);
+        context.waitTicks(10);
+        served.put(path, good);
+        context.runOnClient(client -> press(screenButton(client, "稍后")));
+        context.waitForScreen(TitleScreen.class);
+    }
+
+    /** 造一份「上次换过文件」的记录和备份目录，点「回滚到上一次」。 */
+    private void rollbackQueued(ClientGameTestContext context, Updater updater) throws IOException {
+        Files.createDirectories(updater.dirs().root().resolve("backup/clienttest"));
+        Files.writeString(updater.dirs().last(),
+                Json.write(Map.of("status", "applied", "backup", "backup/clienttest", "reported", true)));
+        openList(context);
+        context.waitFor(client -> screenButton(client, "回滚到上一次") != null
+                && screenButton(client, "回滚到上一次").active);
+        context.runOnClient(client -> press(screenButton(client, "回滚到上一次")));
+        context.waitTicks(5);
+        if (!updater.pending() || !Files.readString(updater.dirs().pending()).contains("rollback")) {
+            throw new AssertionError("点回滚后没有排上回滚计划");
+        }
+        context.takeScreenshot(TestScreenshotOptions.of("updater-rollback-queued").disableCounterPrefix());
+        note("回滚已安排页已截图");
+        // 不真回滚：撤掉计划和造出来的记录。
+        updater.cancelPending();
+        Files.delete(updater.dirs().last());
+        context.runOnClient(client -> press(screenButton(client, "稍后")));
+        context.waitForScreen(TitleScreen.class);
+    }
+
+    private static void openList(ClientGameTestContext context) {
+        context.setScreen(TitleScreen::new);
+        context.waitFor(client -> menuButton(client) != null);
+        context.runOnClient(client -> press(menuButton(client)));
+        context.waitForScreen(UpdateScreen.class);
+        context.waitTicks(5);
     }
 
     private static void press(AbstractButton button) {

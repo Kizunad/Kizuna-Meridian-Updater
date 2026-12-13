@@ -2,6 +2,7 @@ package dev.kizuna.meridian.updater.client;
 
 import dev.kizuna.meridian.updater.Texts;
 import dev.kizuna.meridian.updater.core.Check;
+import dev.kizuna.meridian.updater.core.LineWrap;
 import dev.kizuna.meridian.updater.core.Reason;
 import dev.kizuna.meridian.updater.core.Updater;
 import java.io.IOException;
@@ -14,6 +15,7 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
 
 /**
  * 模组更新清单页：每行模组名、本机状态、要下载的大小，底下「全部更新」「回滚到上一次」「稍后」。
@@ -27,6 +29,10 @@ public final class UpdateScreen extends Screen {
     private static final int TOP = 36;
     private static final int FOOTER = 36;
     private static final int LIST_WIDTH = 360;
+    /** 整句提示两侧留白、行距、最多行数。 */
+    private static final int MARGIN = 8;
+    private static final int LINE_HEIGHT = 10;
+    private static final int MAX_LINES = 3;
     private final Screen parent;
     private State state = State.LIST;
     /** FAILED 时底部那一句。 */
@@ -158,6 +164,34 @@ public final class UpdateScreen extends Screen {
         minecraft.gui.setScreen(parent);
     }
 
+    /** FAILED 时底部那一句（客户端验收要核它换行后的宽度）。 */
+    public Component failureLine() {
+        return failureLine;
+    }
+
+    /** 整句提示可用的宽度。 */
+    public int messageWidth() {
+        return width - MARGIN * 2;
+    }
+
+    /** 整句提示按可用宽度换行，最多三行；还放不下（原因里带长网址时）第三行末尾写省略号，全文在日志里。 */
+    public List<FormattedCharSequence> wrap(Component text) {
+        return LineWrap.lines(text.getString(), messageWidth(), MAX_LINES, font::width).stream()
+                .map(line -> Component.literal(line).getVisualOrderText())
+                .toList();
+    }
+
+    private void centeredLines(GuiGraphicsExtractor graphics, List<FormattedCharSequence> lines, int y, int color) {
+        for (var line : lines) {
+            graphics.centeredText(font, line, width / 2, y, color);
+            y += LINE_HEIGHT;
+        }
+    }
+
+    private int listWidth() {
+        return Math.min(LIST_WIDTH, messageWidth());
+    }
+
     @Override
     public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
         scroll = Math.max(0, Math.min(maxScroll(), scroll - (int) Math.signum(vertical) * ROW_HEIGHT));
@@ -175,7 +209,8 @@ public final class UpdateScreen extends Screen {
     }
 
     private int maxScroll() {
-        return Math.max(0, rows().size() * ROW_HEIGHT - (height - TOP - FOOTER - 18));
+        int failure = state == State.FAILED ? wrap(failureLine).size() * LINE_HEIGHT : 0;
+        return Math.max(0, rows().size() * ROW_HEIGHT - (height - TOP - FOOTER - 18 - failure));
     }
 
     @Override
@@ -183,36 +218,45 @@ public final class UpdateScreen extends Screen {
         super.extractRenderState(graphics, mouseX, mouseY, partialTick);
         graphics.centeredText(font, title, width / 2, 12, WHITE);
         Check check = UpdaterClient.latest();
-        graphics.centeredText(font, headline(check), width / 2, 24, GRAY);
-        int left = width / 2 - LIST_WIDTH / 2;
-        int right = left + LIST_WIDTH;
+        centeredLines(graphics, wrap(headline(check)), 24, GRAY);
+        int left = width / 2 - listWidth() / 2;
+        int right = left + listWidth();
         int bottom = height - FOOTER;
+        int failureHeight = 0;
         switch (state) {
             case DOWNLOADING -> {
                 var now = UpdaterClient.updater().downloadProgress();
                 String file = now == null ? "" : now.file();
-                graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.downloading",
-                        size(now == null ? 0 : now.done()), size(now == null ? 0 : now.total()), file), width / 2, height / 2, WHITE);
+                centeredLines(graphics, wrap(Component.translatable("kizuna_meridian_updater.downloading",
+                        size(now == null ? 0 : now.done()), size(now == null ? 0 : now.total()), file)), height / 2, WHITE);
                 return;
             }
             case READY -> {
-                graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.ready"), width / 2, height / 2 - 6, WHITE);
-                graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.ready_hint"), width / 2, height / 2 + 6, GRAY);
+                var ready = wrap(Component.translatable("kizuna_meridian_updater.ready"));
+                int y = height / 2 - 6;
+                centeredLines(graphics, ready, y, WHITE);
+                centeredLines(graphics, wrap(Component.translatable("kizuna_meridian_updater.ready_hint")),
+                        y + ready.size() * LINE_HEIGHT + 2, GRAY);
                 return;
             }
             case ROLLBACK_QUEUED -> {
-                graphics.centeredText(font, Component.translatable("kizuna_meridian_updater.rollback_queued"), width / 2, height / 2, WHITE);
+                centeredLines(graphics, wrap(Component.translatable("kizuna_meridian_updater.rollback_queued")),
+                        height / 2, WHITE);
                 return;
             }
-            case FAILED -> graphics.centeredText(font, failureLine,
-                    width / 2, bottom - 12, WHITE);
+            case FAILED -> {
+                // 最后一行贴着按钮上方，行数多了往上长，列表跟着让位。
+                var lines = wrap(failureLine);
+                failureHeight = lines.size() * LINE_HEIGHT;
+                centeredLines(graphics, lines, bottom - 2 - failureHeight, WHITE);
+            }
             default -> {
             }
         }
         if (check == null || check.status() != Check.Status.OK || UpdaterClient.checking()) {
             return;
         }
-        int listBottom = state == State.FAILED ? bottom - 16 : bottom;
+        int listBottom = state == State.FAILED ? bottom - 6 - failureHeight : bottom;
         graphics.enableScissor(left, TOP + 6, right, listBottom);
         int y = TOP + 8 - scroll;
         for (Check.Item item : rows()) {
@@ -223,7 +267,7 @@ public final class UpdateScreen extends Screen {
                 graphics.text(font, status, right - 70 - font.width(status), y, item.actionable() ? WHITE : GRAY);
                 graphics.text(font, sizeText, right - font.width(sizeText), y, GRAY);
                 String detail = detail(item);
-                graphics.text(font, font.plainSubstrByWidth(detail, LIST_WIDTH), left, y + 11, GRAY);
+                graphics.text(font, font.plainSubstrByWidth(detail, listWidth()), left, y + 11, GRAY);
             }
             y += ROW_HEIGHT;
         }
