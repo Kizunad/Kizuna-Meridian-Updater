@@ -9,7 +9,7 @@
     "issues": "https://github.com/Kizunad/Kizuna-Meridian-Updater/issues"
   },
   "icon": "assets/kizuna_meridian_updater/icon.png",
-  "description": "Checks the signed official Kizuna Meridian mod list and updates mods by SHA-256, on request.\n拉签名过的官方经脉模组清单，按 SHA-256 逐个比本机模组，点了才更新。",
+  "description": "Checks the signed official Kizuna Meridian mod list against your mods, and updates them only when you ask.\n检查带有签名的官方模组清单，与本机模组逐个核对，玩家点击后才会更新。",
   "authors": [
     "Kizunad"
   ],

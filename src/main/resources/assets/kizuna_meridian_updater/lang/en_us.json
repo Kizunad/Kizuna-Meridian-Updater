@@ -50,7 +50,7 @@
   "kizuna_meridian_updater.rollback.swap_running": "The previous update is still swapping files; queue the rollback after it finishes",
   "kizuna_meridian_updater.rollback.nothing": "There is no previous update to roll back",
   "kizuna_meridian_updater.rollback.no_record": "No record of a previous update was found",
-  "kizuna_meridian_updater.rollback.not_update": "The last change was not a successful update, so there is nothing to roll back",
+  "kizuna_meridian_updater.rollback.not_update": "The last operation was a rollback, or an update that replaced no files, so there is nothing to roll back",
   "kizuna_meridian_updater.rollback.backup_missing": "The backup folder is gone: %s",
   "kizuna_meridian_updater.rollback.target_exists": "mods already contains %s; it was not overwritten",
   "kizuna_meridian_updater.swap.staging_mismatch": "The downloaded %s does not match the update plan",
