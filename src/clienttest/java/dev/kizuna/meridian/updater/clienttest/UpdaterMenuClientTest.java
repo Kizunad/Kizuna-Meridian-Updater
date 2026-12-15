@@ -173,6 +173,19 @@ public final class UpdaterMenuClientTest implements FabricClientGameTest {
             failedDownload(context, updater);
             rollbackQueued(context, updater);
 
+            // 服务器在、清单回 404（还没发版）：清单页写「没有清单」，不写「连不上」。
+            served.remove("/index.json");
+            served.remove("/index.json.sig");
+            Check unpublished = UpdaterClient.recheck().join();
+            if (unpublished.status() != Check.Status.NOT_PUBLISHED) {
+                throw new AssertionError("清单 404 应是 NOT_PUBLISHED，实际 " + unpublished.status());
+            }
+            openList(context);
+            context.takeScreenshot(TestScreenshotOptions.of("updater-not-published").disableCounterPrefix());
+            note("没有清单页已截图");
+            context.runOnClient(client -> press(screenButton(client, "稍后")));
+            context.waitForScreen(TitleScreen.class);
+
             // 清单被改了一个字节：清单页写清楚，不静默。
             publish(mods1, false);
             Check bad = UpdaterClient.recheck().join();

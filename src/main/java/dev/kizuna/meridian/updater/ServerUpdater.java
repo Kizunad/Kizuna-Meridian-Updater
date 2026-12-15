@@ -135,6 +135,7 @@ final class ServerUpdater {
                     ? Texts.key("command.current", check.manifest().release())
                     : Texts.key("command.summary", check.manifest().release(), check.actionable().size());
             case OFFLINE -> Texts.key("command.offline", Texts.of(check.reason()));
+            case NOT_PUBLISHED -> Texts.key("command.not_published", Texts.of(check.reason()));
             case BAD_SIGNATURE -> Texts.key("command.bad_signature");
             case UNUSABLE -> Texts.key("command.unusable", Texts.of(check.reason()));
         };

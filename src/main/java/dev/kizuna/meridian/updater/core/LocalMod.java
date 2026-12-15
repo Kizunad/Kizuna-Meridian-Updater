@@ -10,11 +10,22 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.zip.ZipFile;
 
-/** mods/ 下一个 JAR：文件名、fabric.mod.json 里的 id 和名字、SHA-256、字节数。 */
-public record LocalMod(String file, String id, String name, String sha256, long size) {
+/** mods/ 下一个 JAR：文件名、fabric.mod.json 里的 id 和名字、SHA-256、字节数、声明的端（client、server、*）。 */
+public record LocalMod(String file, String id, String name, String sha256, long size, String environment) {
+    /** 没声明 environment 的 JAR 两端都加载。 */
+    public LocalMod(String file, String id, String name, String sha256, long size) {
+        this(file, id, name, sha256, size, "*");
+    }
+
+    /** Fabric 在这一端（客户端或专用服务器）会不会加载它。 */
+    public boolean loadsOn(boolean client) {
+        return !environment.equals(client ? "server" : "client");
+    }
+
     /** 扫 mods/ 一层的 JAR（Fabric 也只读这一层）；读不出 fabric.mod.json 的不算模组，跳过。 */
     public static List<LocalMod> scan(Path modsDir) throws IOException {
         var result = new ArrayList<LocalMod>();
@@ -31,7 +42,8 @@ public record LocalMod(String file, String id, String name, String sha256, long 
                 if (meta == null || !(meta.get("id") instanceof String id)) {
                     continue;
                 }
-                result.add(new LocalMod(file, id, Json.optString(meta, "name", id), sha256(path), Files.size(path)));
+                result.add(new LocalMod(file, id, Json.optString(meta, "name", id), sha256(path), Files.size(path),
+                        Json.optString(meta, "environment", "*").toLowerCase(Locale.ROOT)));
             }
         }
         return result;

@@ -52,11 +52,17 @@ final class Fixtures {
     }
 
     static byte[] jar(String id, String filler) {
+        return jar(id, filler, null);
+    }
+
+    /** environment 为 null 时 fabric.mod.json 里不写这一项。 */
+    static byte[] jar(String id, String filler, String environment) {
         try {
             var bytes = new ByteArrayOutputStream();
             try (var zip = new ZipOutputStream(bytes)) {
                 zip.putNextEntry(new ZipEntry("fabric.mod.json"));
-                zip.write(("{\"schemaVersion\":1,\"id\":\"" + id + "\",\"name\":\"" + id + " 名\",\"version\":\"0.1.0\"}")
+                zip.write(("{\"schemaVersion\":1,\"id\":\"" + id + "\",\"name\":\"" + id + " 名\",\"version\":\"0.1.0\""
+                        + (environment == null ? "" : ",\"environment\":\"" + environment + "\"") + "}")
                         .getBytes(StandardCharsets.UTF_8));
                 zip.putNextEntry(new ZipEntry("filler.txt"));
                 zip.write(filler.getBytes(StandardCharsets.UTF_8));

@@ -4,14 +4,18 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /** 一次检查的结果：每个模组一行，外加没查成时的原因（查成了为 null）。 */
 public record Check(Status status, Reason reason, Manifest manifest, List<Item> items) {
     public enum Status {
         /** 查成了（items 里可能全是已是最新）。 */
         OK,
-        /** 连不上、超时、404：静默，只记日志。 */
+        /** 连不上、超时、服务器出错：静默，只记日志。 */
         OFFLINE,
+        /** 服务器连上了，但清单或它的签名回 404（还没发版，或正在上传）：同样不弹提示，清单页换一句话。 */
+        NOT_PUBLISHED,
         /** 清单签名不对：清单页要写清楚，不静默。 */
         BAD_SIGNATURE,
         /** 清单签名对，但内容不能用（游戏版本不符、比已见过的旧、格式不对）。 */
@@ -56,9 +60,14 @@ public record Check(Status status, Reason reason, Manifest manifest, List<Item> 
 
     /** 按 SHA-256 比：版本号基本不变，不能靠版本号判断。 */
     public static Check classify(Manifest manifest, List<LocalMod> local, boolean client) {
+        // 有的模组两端各出一个同 ID 的 JAR，混放在一个 mods/ 里时 Fabric 只加载声明了本端的那个：另一个既不算装了，也不算多装。
+        // 指纹正是清单给本端的那份则仍算装了，免得 JAR 里的声明和清单对不上时每次都报新增。
+        Set<String> listed = manifest.forSide(client).stream().map(ManifestEntry::sha256).collect(Collectors.toSet());
         Map<String, List<LocalMod>> byId = new LinkedHashMap<>();
         for (LocalMod mod : local) {
-            byId.computeIfAbsent(mod.id(), id -> new ArrayList<>()).add(mod);
+            if (mod.loadsOn(client) || listed.contains(mod.sha256())) {
+                byId.computeIfAbsent(mod.id(), id -> new ArrayList<>()).add(mod);
+            }
         }
         var items = new ArrayList<Item>();
         for (ManifestEntry entry : manifest.forSide(client)) {

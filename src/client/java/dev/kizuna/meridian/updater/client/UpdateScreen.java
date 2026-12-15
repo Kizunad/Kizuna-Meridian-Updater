@@ -284,6 +284,7 @@ public final class UpdateScreen extends Screen {
                             UpdaterClient.count(check), size(check.downloadSize()))
                     : Component.translatable("kizuna_meridian_updater.current", check.manifest().release());
             case OFFLINE -> Component.translatable("kizuna_meridian_updater.offline");
+            case NOT_PUBLISHED -> Component.translatable("kizuna_meridian_updater.not_published");
             case BAD_SIGNATURE -> Component.translatable("kizuna_meridian_updater.bad_signature");
             case UNUSABLE -> Texts.of(check.reason());
         };

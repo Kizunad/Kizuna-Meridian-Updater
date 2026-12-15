@@ -202,6 +202,28 @@ public class FlowIntegrationTest {
     }
 
     @Test
+    public void missingManifestIsNotReportedAsOffline() {
+        // 服务器在，但还没发版：清单 404。
+        Check check = updater().check();
+        assertEquals(Check.Status.NOT_PUBLISHED, check.status());
+        assertEquals("fetch.http_status", check.reason().key());
+        // 清单在、签名还没传上去。
+        publish("2026-12-03T00:00:00Z", changedNew);
+        served.remove("/index.json.sig");
+        assertEquals(Check.Status.NOT_PUBLISHED, updater().check().status());
+    }
+
+    @Test
+    public void serverErrorStaysOffline() {
+        server.removeContext("/");
+        server.createContext("/", exchange -> {
+            exchange.sendResponseHeaders(500, -1);
+            exchange.close();
+        });
+        assertEquals(Check.Status.OFFLINE, updater().check().status());
+    }
+
+    @Test
     public void downloadsOnlyFromAllowedHosts() throws Exception {
         publish("2026-12-03T00:00:00Z", changedNew);
         byte[] body = Fixtures.manifest("2026-12-03T00:00:00Z", List.of(

@@ -55,7 +55,7 @@ public final class Updater {
         return dirs;
     }
 
-    /** 拉清单、验签、扫 mods/、逐个比。连不上返回 OFFLINE，不抛。 */
+    /** 拉清单、验签、扫 mods/、逐个比。连不上返回 OFFLINE、服务器上没有清单返回 NOT_PUBLISHED，不抛。 */
     public Check check() {
         Manifest manifest = null;
         for (int attempt = 1; manifest == null; attempt++) {
@@ -67,8 +67,9 @@ public final class Updater {
                 signature = new String(fetcher.get(URI.create(manifestUri + ".sig"), 1024, MANIFEST_TIMEOUT),
                         StandardCharsets.US_ASCII);
             } catch (IOException | RuntimeException offline) {
+                Reason reason = Reason.from(offline);
                 LOG.info("模组更新：拉不到清单（{}），这次不查", offline.toString());
-                return Check.failed(Check.Status.OFFLINE, Reason.from(offline));
+                return Check.failed(notFound(reason) ? Check.Status.NOT_PUBLISHED : Check.Status.OFFLINE, reason);
             }
             try {
                 manifest = Manifest.verifyAndParse(body, signature, key);
@@ -107,6 +108,10 @@ public final class Updater {
             LOG.warn("模组更新：读不了 mods/：{}", unreadable.toString());
             return Check.failed(Check.Status.UNUSABLE, Reason.of("check.mods_unreadable", unreadable));
         }
+    }
+
+    private static boolean notFound(Reason reason) {
+        return reason.key().equals("fetch.http_status") && reason.args().getFirst().equals("404");
     }
 
     private static boolean pause(Duration duration) {

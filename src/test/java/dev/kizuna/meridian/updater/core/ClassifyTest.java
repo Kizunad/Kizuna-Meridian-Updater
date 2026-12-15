@@ -2,13 +2,19 @@ package dev.kizuna.meridian.updater.core;
 
 import static org.junit.Assert.assertEquals;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 public class ClassifyTest {
+    @Rule
+    public TemporaryFolder temporary = new TemporaryFolder();
+
     private static LocalMod local(String file, String id, byte[] data) {
         return new LocalMod(file, id, id, Fixtures.sha(data), data.length);
     }
@@ -59,6 +65,53 @@ public class ClassifyTest {
         Check check = Check.classify(manifest(), installed, false);
         assertEquals(Map.of("same", Check.Kind.CURRENT, "changed", Check.Kind.CURRENT, "fresh", Check.Kind.CURRENT,
                 "twin", Check.Kind.UPDATE, "srv", Check.Kind.NEW), kinds(check));
+    }
+
+    private static LocalMod local(String file, String id, byte[] data, String environment) {
+        return new LocalMod(file, id, id, Fixtures.sha(data), data.length, environment);
+    }
+
+    @Test
+    public void otherSideJarsOfTheSameIdAreIgnored() {
+        var installed = List.of(
+                local("twin-client-0.1.0.jar", "twin", Fixtures.jar("twin", "c"), "client"),
+                local("twin-server-0.1.0.jar", "twin", Fixtures.jar("twin", "s"), "server"));
+        for (boolean client : new boolean[]{true, false}) {
+            Check check = Check.classify(manifest(), installed, client);
+            assertEquals(Check.Kind.CURRENT, kinds(check).get("twin"));
+            assertEquals(null, kinds(check).get("twin+dup"));
+        }
+    }
+
+    @Test
+    public void updatingOneSideLeavesTheOtherSideJarAlone() {
+        var installed = List.of(
+                local("twin-client-old.jar", "twin", Fixtures.jar("twin", "c0"), "client"),
+                local("twin-server-old.jar", "twin", Fixtures.jar("twin", "s0"), "server"));
+        Check.Item twin = Check.classify(manifest(), installed, true).items().stream()
+                .filter(item -> item.id().equals("twin")).findFirst().orElseThrow();
+        assertEquals(Check.Kind.UPDATE, twin.kind());
+        assertEquals(List.of("twin-client-old.jar"), twin.remove().stream().map(LocalMod::file).toList());
+    }
+
+    @Test
+    public void onlyTheOtherSideInstalledCountsAsMissing() {
+        var installed = List.of(local("twin-server-0.1.0.jar", "twin", Fixtures.jar("twin", "s"), "server"));
+        assertEquals(Check.Kind.NEW, kinds(Check.classify(manifest(), installed, true)).get("twin"));
+    }
+
+    @Test
+    public void listedFingerprintCountsEvenIfTheJarDeclaresTheOtherSide() {
+        var installed = List.of(local("ui-client-0.1.0.jar", "ui", Fixtures.jar("ui", "c"), "server"));
+        assertEquals(Check.Kind.CURRENT, kinds(Check.classify(manifest(), installed, true)).get("ui"));
+    }
+
+    @Test
+    public void scanReadsTheDeclaredEnvironment() throws IOException {
+        var mods = temporary.newFolder("mods").toPath();
+        Fixtures.write(mods, "a.jar", Fixtures.jar("a", "v1", "client"));
+        Fixtures.write(mods, "b.jar", Fixtures.jar("b", "v1"));
+        assertEquals(List.of("client", "*"), LocalMod.scan(mods).stream().map(LocalMod::environment).toList());
     }
 
     @Test
